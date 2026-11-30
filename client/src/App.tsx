@@ -124,12 +124,15 @@ export function App() {
 
     fetch('/api/status')
       .then(async (res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const ct = res.headers?.get('content-type') || '';
+        if (!res.ok || !ct.includes('application/json')) {
+          throw new Error(`HTTP ${res.status}`);
+        }
         return (await res.json()) as ApiStatusResponse;
       })
       .then((data) => {
         if (!cancelled) {
-          setEngineMode(data.mode);
+          setEngineMode(data?.mode === 'hybrid_ai' ? 'hybrid_ai' : 'local');
           setStatusError(false);
         }
       })

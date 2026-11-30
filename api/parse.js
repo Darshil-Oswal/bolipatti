@@ -1,9 +1,10 @@
 function getCloudProviderConfig() {
   const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
-  if (geminiKey) return { provider: 'gemini', apiKey: geminiKey };
+  const geminiModel = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim() || 'gemini-2.5-flash';
+  if (geminiKey) return { provider: 'gemini', apiKey: geminiKey, geminiModel };
 
   const sarvamKey = (process.env.SARVAM_API_KEY || '').trim();
-  if (sarvamKey) return { provider: 'sarvam', apiKey: sarvamKey };
+  if (sarvamKey) return { provider: 'sarvam', apiKey: sarvamKey, geminiModel };
 
   return null;
 }
@@ -33,11 +34,19 @@ function parseJsonFromModelText(rawText) {
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
-  return JSON.parse(cleaned);
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const match = cleaned.match(/\{[\s\S]*\}/);
+    if (!match) {
+      throw new Error('Model response did not contain valid JSON');
+    }
+    return JSON.parse(match[0]);
+  }
 }
 
-async function callGeminiExtract(apiKey, prompt, signal) {
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
+async function callGeminiExtract(apiKey, prompt, signal, model = 'gemini-2.5-flash') {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
   const resp = await fetch(endpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -111,7 +120,7 @@ export async function POST(request) {
     const prompt = buildExtractionPrompt(text.trim(), language, localDraft);
     const refined =
       config.provider === 'gemini'
-        ? await callGeminiExtract(config.apiKey, prompt, controller.signal)
+        ? await callGeminiExtract(config.apiKey, prompt, controller.signal, config.geminiModel)
         : await callSarvamExtract(config.apiKey, prompt, controller.signal);
 
     return Response.json({

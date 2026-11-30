@@ -13,12 +13,29 @@ app.use(express.json({ limit: '6mb' }));
 
 function getCloudProviderConfig() {
   const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
-  if (geminiKey) return { provider: 'gemini', apiKey: geminiKey };
+  const geminiModel = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim() || 'gemini-2.5-flash';
+  if (geminiKey) return { provider: 'gemini', apiKey: geminiKey, geminiModel };
 
   const sarvamKey = (process.env.SARVAM_API_KEY || '').trim();
-  if (sarvamKey) return { provider: 'sarvam', apiKey: sarvamKey };
+  if (sarvamKey) return { provider: 'sarvam', apiKey: sarvamKey, geminiModel };
 
   return null;
+}
+
+function parseJsonFromModelText(rawText) {
+  const cleaned = String(rawText || '')
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const match = cleaned.match(/\{[\s\S]*\}/);
+    if (!match) {
+      throw new Error('Model response did not contain valid JSON');
+    }
+    return JSON.parse(match[0]);
+  }
 }
 
 function buildExtractionPrompt(text, language, localDraft) {
@@ -41,16 +58,8 @@ function buildExtractionPrompt(text, language, localDraft) {
   ].join('\n');
 }
 
-function parseJsonFromModelText(rawText) {
-  const cleaned = String(rawText || '')
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
-  return JSON.parse(cleaned);
-}
-
-async function callGeminiExtract(apiKey, prompt, signal) {
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
+async function callGeminiExtract(apiKey, prompt, signal, model = 'gemini-2.5-flash') {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
   const resp = await fetch(endpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -142,7 +151,7 @@ app.post('/api/parse', async (req, res) => {
     const prompt = buildExtractionPrompt(text.trim(), language, localDraft);
     const refined =
       config.provider === 'gemini'
-        ? await callGeminiExtract(config.apiKey, prompt, controller.signal)
+        ? await callGeminiExtract(config.apiKey, prompt, controller.signal, config.geminiModel)
         : await callSarvamExtract(config.apiKey, prompt, controller.signal);
 
     res.json({
@@ -183,7 +192,7 @@ app.post('/api/transcribe', async (req, res) => {
   try {
     let transcript = '';
     if (config.provider === 'gemini') {
-      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(config.apiKey)}`;
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(config.geminiModel)}:generateContent?key=${encodeURIComponent(config.apiKey)}`;
       const prompt = [
         `Transcribe this worker audio clip verbatim in ${language || 'hi-IN'} (Hindi, Marathi, Hinglish, Marathlish, or Indian English).`,
         'Preserve numbers, amounts, names, and dates accurately.',
@@ -252,7 +261,12 @@ const clientDistPath = path.resolve(__dirname, '..', 'client', 'dist');
 if (fs.existsSync(clientDistPath)) {
   app.use(express.static(clientDistPath));
 
-  app.get('*', (_req, res) => {
+  // Express 4/5 safe SPA fallback for non-/api GET routes
+  app.use((req, res, next) => {
+    if (req.method !== 'GET' || req.path.startsWith('/api')) {
+      next();
+      return;
+    }
     res.sendFile(path.join(clientDistPath, 'index.html'));
   });
 } else {

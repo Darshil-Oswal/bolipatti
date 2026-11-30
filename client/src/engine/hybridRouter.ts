@@ -293,8 +293,13 @@ export async function parseDealHybrid(
       return localDraft;
     }
 
+    const contentType = res.headers?.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return localDraft;
+    }
+
     const data = (await res.json()) as ParseApiResponse;
-    if (!data.ok || !data.refined) {
+    if (!data || typeof data !== 'object' || !data.ok || !data.refined || typeof data.refined !== 'object') {
       return localDraft;
     }
 

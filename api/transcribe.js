@@ -1,15 +1,30 @@
 function getCloudProviderConfig() {
   const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
-  if (geminiKey) return { provider: 'gemini', apiKey: geminiKey };
+  const geminiModel = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim() || 'gemini-2.5-flash';
+  if (geminiKey) return { provider: 'gemini', apiKey: geminiKey, geminiModel };
 
   const sarvamKey = (process.env.SARVAM_API_KEY || '').trim();
-  if (sarvamKey) return { provider: 'sarvam', apiKey: sarvamKey };
+  if (sarvamKey) return { provider: 'sarvam', apiKey: sarvamKey, geminiModel };
 
   return null;
 }
 
-async function transcribeWithGemini(apiKey, audioBase64, mimeType, language, signal) {
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
+function parseJsonFromModelText(rawText) {
+  const cleaned = String(rawText || '')
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const match = cleaned.match(/\{[\s\S]*\}/);
+    if (!match) return {};
+    return JSON.parse(match[0]);
+  }
+}
+
+async function transcribeWithGemini(apiKey, audioBase64, mimeType, language, signal, model = 'gemini-2.5-flash') {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
   const prompt = [
     `Transcribe this worker audio clip verbatim in ${language || 'hi-IN'} (Hindi, Marathi, Hinglish, Marathlish, or Indian English).`,
     'Preserve numbers, amounts, names, and dates accurately.',
@@ -44,12 +59,7 @@ async function transcribeWithGemini(apiKey, audioBase64, mimeType, language, sig
   if (!resp.ok) throw new Error(`Gemini STT HTTP ${resp.status}`);
   const data = await resp.json();
   const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
-  const parsed = JSON.parse(
-    rawText
-      .replace(/^```(?:json)?\s*/i, '')
-      .replace(/\s*```$/i, '')
-      .trim()
-  );
+  const parsed = parseJsonFromModelText(rawText);
   return typeof parsed.transcript === 'string' ? parsed.transcript.trim() : '';
 }
 
@@ -102,7 +112,7 @@ export async function POST(request) {
   try {
     const transcript =
       config.provider === 'gemini'
-        ? await transcribeWithGemini(config.apiKey, audioBase64, mimeType, language, controller.signal)
+        ? await transcribeWithGemini(config.apiKey, audioBase64, mimeType, language, controller.signal, config.geminiModel)
         : await transcribeWithSarvam(config.apiKey, audioBase64, mimeType, language, controller.signal);
 
     if (!transcript) {

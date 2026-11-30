@@ -5,6 +5,7 @@ client/dist/
 .vercel/
 .env
 .env.*
+!.env.example
 *.log
 .DS_Store
 Thumbs.db

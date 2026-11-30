@@ -8,4 +8,7 @@ services:
     environment:
       - PORT=3000
       - NODE_ENV=production
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-2.5-flash}
+      - SARVAM_API_KEY=${SARVAM_API_KEY:-}
     restart: unless-stopped

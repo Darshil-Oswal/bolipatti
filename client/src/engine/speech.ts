@@ -334,7 +334,8 @@ async function transcribeRecordedAudioBlob(
         language,
       }),
     });
-    if (!resp.ok) return null;
+    const ct = resp.headers?.get('content-type') || '';
+    if (!resp.ok || !ct.includes('application/json')) return null;
     const data = (await resp.json()) as { ok?: boolean; transcript?: string };
     if (data.ok && typeof data.transcript === 'string' && data.transcript.trim()) {
       return data.transcript.trim();
