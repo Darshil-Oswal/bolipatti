@@ -75,4 +75,4 @@ All variables are **optional**. Copy `.env.example` to `.env` only if you want t
 ## Tech Stack (Verified from `package.json`)
 
 - **Frontend (`client/`):** React `^18.3.1`, TypeScript `^5.7.2`, Vite `^6.0.5`, Tailwind CSS `^3.4.17`, Framer Motion `^11.15.0`, Lucide React `^0.468.0`, `qrcode.react` `^4.2.0`, `qrcode` `^1.5.4`, `jspdf` `^2.5.2`, `idb` `^8.0.0`.
-- **Server (`server/` & `api/`):** Node.js (`20-alpine` in Docker), Express `^4.21.2` (`server/index.js`), Vercel Serverless functions (`api/status.js`, `api/parse.js`, `api/transcribe.js`).
+- **Server (`server/` & `api/`):** Node.js (`22-alpine` in Docker), Express `^4.21.2` (`server/index.js`), Vercel Serverless functions (`api/status.js`, `api/parse.js`, `api/transcribe.js`).
