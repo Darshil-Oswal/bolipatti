@@ -275,25 +275,45 @@ export function SpeakScreen({
             {transcript || 'Sharma ji ke ghar hall painting, 25000 total, 5000 advance...'}
           </p>
 
-          {/* Real-Time Hardware Mic Volume Waveform Bars */}
+          {/* Active Voice Waveform Bars (Audio VU in cloud fallback, live keyframe pulse in Web Speech) */}
           <div
             aria-hidden="true"
             className="flex h-8 shrink-0 items-center gap-[3px]"
           >
-            {WAVE_BARS.map((heightRatio, idx) => {
-              const liveBoost = isListening
-                ? Math.max(0.28, Math.min(1, 0.25 + micVolume * 1.15))
-                : 0.72;
-              const targetHeight = Math.round(heightRatio * liveBoost * 30);
-              return (
-                <motion.span
-                  key={idx}
-                  className="w-[3px] rounded-full bg-bp-emerald"
-                  animate={{ height: `${Math.max(5, targetHeight)}px` }}
-                  transition={{ duration: 0.09, ease: 'easeOut' }}
-                />
-              );
-            })}
+            {WAVE_BARS.map((heightRatio, idx) => (
+              <motion.span
+                key={idx}
+                className="w-[3px] rounded-full bg-bp-emerald"
+                animate={
+                  isListening
+                    ? voiceEngine === 'cloud_audio'
+                      ? {
+                          height: `${Math.max(
+                            5,
+                            Math.round(heightRatio * Math.max(0.28, Math.min(1, 0.25 + micVolume * 1.15)) * 30)
+                          )}px`,
+                        }
+                      : {
+                          height: [
+                            `${Math.round(heightRatio * 14)}px`,
+                            `${Math.round(heightRatio * 28)}px`,
+                            `${Math.round(heightRatio * 11)}px`,
+                          ],
+                        }
+                    : { height: `${Math.round(heightRatio * 22)}px` }
+                }
+                transition={
+                  isListening && voiceEngine !== 'cloud_audio'
+                    ? {
+                        duration: 0.6,
+                        repeat: Infinity,
+                        delay: idx * 0.08,
+                        ease: 'easeInOut',
+                      }
+                    : { duration: 0.12, ease: 'easeOut' }
+                }
+              />
+            ))}
           </div>
         </div>
 

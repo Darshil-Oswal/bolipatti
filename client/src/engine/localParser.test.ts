@@ -490,23 +490,36 @@ assertTrue(Boolean(legacyNormalized.worker_name) && Boolean(legacyNormalized.wor
       }
     }
 
+    let getUserMediaCalled = false;
     (globalThis as { window: unknown }).window = {
       isSecureContext: true,
-      location: { hostname: 'localhost' },
+      location: { hostname: 'bolipatti.vercel.app' },
       SpeechRecognition: MockSpeechRecognition,
       setTimeout: globalThis.setTimeout.bind(globalThis),
       clearTimeout: globalThis.clearTimeout.bind(globalThis),
       setInterval: globalThis.setInterval.bind(globalThis),
       clearInterval: globalThis.clearInterval.bind(globalThis),
     };
+    const prevNav = (globalThis as { navigator?: unknown }).navigator;
+    (globalThis as { navigator: unknown }).navigator = {
+      userAgent: 'Mozilla/5.0 (Linux; Android 14) Chrome/130.0',
+      mediaDevices: {
+        getUserMedia: async () => {
+          getUserMediaCalled = true;
+          throw new Error('Must not steal Android Speech Service mic');
+        },
+      },
+    };
 
+    try {
     // Test A: Premature onend mid-sentence triggers automatic seamless restart without truncating
     const interimSnapshots: string[] = [];
     const autoRestartResult = await new Promise<string>((resolve, reject) => {
       startSpeechRecognition({
         lang: 'mr-IN',
         continuous: true,
-        silenceTimeoutMs: 320,
+        silenceTimeoutMs: 450,
+        onVolume: () => {},
         onInterim: (t) => interimSnapshots.push(t),
         onFinal: (t) => resolve(t),
         onError: (err) => reject(new Error(`Unexpected error: ${err}`)),
@@ -526,15 +539,16 @@ assertTrue(Boolean(legacyNormalized.worker_name) && Boolean(legacyNormalized.wor
         instances[1].onend?.({} as Event);
       }, 30);
 
-      // Instance 2 should auto-restart seamlessly (~50ms later) and receive second clause
+      // Instance 2 should auto-restart seamlessly and receive second clause
       setTimeout(() => {
         instances[2].onresult?.({
           resultIndex: 0,
           results: [{ isFinal: true, length: 1, 0: { transcript: '25000 का कुल काम सामान साहब देंगे', confidence: 0.92 } }],
         });
-      }, 130);
+      }, 310);
     });
 
+    assertEqual(getUserMediaCalled, false, 'Web Speech must NOT call getUserMedia concurrently on Android');
     assertTrue(instances.length >= 3, 'Auto-restarted seamlessly into a 3rd recognition instance');
     const parsedVoice = parseDealTranscript(autoRestartResult, 'mr-IN');
     assertEqual(parsedVoice.total_amount_inr, 25000, 'Restarted voice sentence kept total 25000');
@@ -557,6 +571,13 @@ assertTrue(Boolean(legacyNormalized.worker_name) && Boolean(legacyNormalized.wor
       ctrl?.stop();
     });
     assertEqual(manualResult, 'Kitchen painting 12000 total', 'Manual stop flushes interim transcript cleanly');
+    } finally {
+      if (prevNav === undefined) {
+        delete (globalThis as { navigator?: unknown }).navigator;
+      } else {
+        (globalThis as { navigator?: unknown }).navigator = prevNav;
+      }
+    }
   } finally {
     if (prevWindow === undefined) {
       delete (globalThis as { window?: unknown }).window;

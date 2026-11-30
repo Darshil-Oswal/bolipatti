@@ -720,10 +720,8 @@ export function startSpeechRecognition(
       recognition.onstart = () => {
         if (activeInstance !== recognition || aborted) return;
         notifyStartedOnce();
-        // Start hardware VU monitor only after Web Speech successfully opened the mic
-        if ((callbacks.onVolume || allowCloudFallback) && !micStream && !retriedWithoutStream) {
-          void initAuxMicMonitor(false);
-        }
+        // NEVER open getUserMedia alongside Web Speech: on Android, Chrome's getUserMedia
+        // steals the hardware mic and triggers "Speech recognition and synthesis from Google cannot record now".
         if (continuousMode && !hasReceivedSpeech && idleTimer === null) {
           const remainingIdle = Math.max(2500, idleMs - (Date.now() - startedAt));
           idleTimer = window.setTimeout(() => {
@@ -847,11 +845,14 @@ export function startSpeechRecognition(
 
         if (stillWaitingSilence) {
           restartsLeft -= 1;
+          const isAndroid =
+            typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
+          const restartDelayMs = isAndroid ? 240 : 60;
           restartTimer = window.setTimeout(() => {
             if (!aborted && !manuallyStopped && !finalDispatched) {
               launchWebSpeech(languageChain[langChainIdx]);
             }
-          }, 50);
+          }, restartDelayMs);
           return;
         }
 
@@ -893,7 +894,7 @@ export function startSpeechRecognition(
     if (ttsActive) {
       startDelayTimer = window.setTimeout(() => {
         launchWebSpeech(languageChain[0]);
-      }, 140);
+      }, 260);
     } else {
       // Synchronous on user click stack so browser user-activation gesture is preserved
       launchWebSpeech(languageChain[0]);
