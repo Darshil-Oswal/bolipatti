@@ -81,17 +81,37 @@ function sha256FallbackHex(message: string): string {
 export function canonicalDealPayload(job: JobRecord): string {
   const canonical = {
     id: job.id,
+    customer_name: job.customer_name ?? '',
     job_type: job.job_type,
+    base_total_inr: job.base_total_inr ?? null,
     total_amount_inr: job.total_amount_inr,
     advance_paid_inr: job.advance_paid_inr,
     balance_due_inr: job.balance_due_inr,
     material_payer: job.material_payer,
     deadline_date: job.deadline_date,
-    addendums: job.addendums.map((a) => ({
+    addendums: (job.addendums ?? []).map((a) => ({
       description: a.description,
       amount_inr: a.amount_inr,
       timestamp: a.timestamp,
     })),
+    materials_list: (job.materials_list ?? []).map((m) => ({
+      name: m.name,
+      cost_inr: m.cost_inr,
+      qty: m.qty ?? '',
+    })),
+    advances_log: (job.advances_log ?? []).map((entry) => ({
+      amount_inr: entry.amount_inr,
+      note: entry.note,
+      timestamp: entry.timestamp,
+    })),
+    proof_photos: (job.proof_photos ?? []).map((p) => ({
+      id: p.id,
+      caption: p.caption,
+      tag: p.tag,
+      timestamp: p.timestamp,
+    })),
+    worker_name: job.worker_name ?? '',
+    worker_upi: job.worker_upi ?? '',
     timestamp: job.updated_at || job.created_at,
   };
   return JSON.stringify(canonical);

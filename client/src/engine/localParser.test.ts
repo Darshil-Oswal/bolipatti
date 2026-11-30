@@ -1,7 +1,25 @@
-import { applyMidJobUpdate, parseDealTranscript, parseFollowUpAnswer } from './localParser';
+import {
+  formatSpeechErrorMessage,
+  mergeSpeechSegments,
+  startSpeechRecognition,
+} from './speech';
+import {
+  applyMidJobUpdate,
+  parseDealTranscript,
+  parseFollowUpAnswer,
+  parseJobUpdateTranscript,
+  parseSingleMaterialText,
+} from './localParser';
 import { computeDealHash } from './crypto';
-import { computeVaultTotals } from '../components/PdfExport';
+import {
+  computeVaultTotals,
+  exportAgreementPdf,
+  exportFinalBillPdf,
+  exportProofOfWorkPdf,
+} from '../components/PdfExport';
 import { parseDealHybrid, shouldUseCloudRefinement } from './hybridRouter';
+import { computeJobTotals, type JobRecord } from '../types/job';
+import { normalizeJobRecord } from '../store/vaultDb';
 
 function assertEqual<T>(actual: T, expected: T, message: string): void {
   if (actual !== expected) {
@@ -255,6 +273,104 @@ const marathiDateCase = parseDealTranscript(
 assertEqual(marathiDateCase.total_amount_inr, 5000, 'Marathi calendar date does not confuse total 5000 with day 15');
 assertEqual(marathiDateCase.deadline_date, '15 Jan', 'Marathi date 15 जानेवारी -> 15 Jan');
 
+// 16. PASS A REQUIRED CASE 1: Devanagari Wall Painting with advance before kul total
+const passA1 = parseDealTranscript(
+  'वॉल पेंटिंग का काम 5000 एडवांस 25000 का कुल काम सामान साहब देंगे',
+  'hi-IN'
+);
+assertEqual(passA1.job_type, 'Wall Painting', 'PassA1 job_type = Wall Painting');
+assertEqual(passA1.total_amount_inr, 25000, 'PassA1 total = 25000');
+assertEqual(passA1.advance_paid_inr, 5000, 'PassA1 advance = 5000');
+assertEqual(passA1.balance_due_inr, 20000, 'PassA1 balance = 20000');
+assertEqual(passA1.material_payer, 'client', 'PassA1 materials = client');
+assertEqual(passA1.advances_log.length, 1, 'PassA1 advances_log has initial entry');
+assertEqual(passA1.advances_log[0].amount_inr, 5000, 'PassA1 advances_log[0] = 5000');
+
+// 17. PASS A REQUIRED CASE 2: Customer name + Hall painting in Hinglish
+const passA2 = parseDealTranscript(
+  'Sharma ji ke ghar hall painting 40000 total, 10000 advance mila, saman client ka, Sunday tak',
+  'hi-IN'
+);
+assertEqual(passA2.customer_name, 'Sharma ji', 'PassA2 customer_name = Sharma ji');
+assertEqual(passA2.job_type, 'Hall Painting', 'PassA2 job_type = Hall Painting');
+assertEqual(passA2.total_amount_inr, 40000, 'PassA2 total = 40000');
+assertEqual(passA2.advance_paid_inr, 10000, 'PassA2 advance = 10000');
+assertEqual(passA2.balance_due_inr, 30000, 'PassA2 balance = 30000');
+assertEqual(passA2.material_payer, 'client', 'PassA2 materials = client');
+assertEqual(passA2.deadline_date, 'Sunday', 'PassA2 deadline = Sunday');
+
+// 18. PASS A REQUIRED CASE 3: Mid-job Devanagari extra work -> addendums (NEVER advance!)
+const passA3 = parseJobUpdateTranscript(
+  'वॉल पेंटिंग के साथ उन्होंने बाहर का दरवाजा भी पेंट करने बोला इसलिए 4000 और ऐड करो',
+  passA1
+);
+assertEqual(passA3.addendums.length, 1, 'PassA3 adds 1 addendum');
+assertEqual(passA3.addendums[0].amount_inr, 4000, 'PassA3 addendum amount = 4000');
+assertEqual(passA3.total_amount_inr, 29000, 'PassA3 total increases to 29000');
+assertEqual(passA3.advance_paid_inr, 5000, 'PassA3 advance unchanged at 5000');
+assertEqual(passA3.balance_due_inr, 24000, 'PassA3 balance increases to 24000');
+
+// 19. PASS A REQUIRED CASE 4: Mid-job Devanagari kharchi -> advance_paid_inr + advances_log
+const passA4 = parseJobUpdateTranscript('2000 खर्ची मिला', passA3);
+assertEqual(passA4.advance_paid_inr, 7000, 'PassA4 advance updated to 7000');
+assertEqual(passA4.advances_log.length, 2, 'PassA4 advances_log has 2 entries');
+assertEqual(passA4.advances_log[1].amount_inr, 2000, 'PassA4 advances_log[1] = 2000');
+assertEqual(passA4.balance_due_inr, 22000, 'PassA4 balance reduced to 22000');
+
+// 20. PASS A REQUIRED CASE 5: Impossible calendar date "30 Feb" rejected with warning
+const invalidDateDeal = parseDealTranscript('Hall painting 10000 total, 30 Feb tak', 'hi-IN');
+assertEqual(invalidDateDeal.deadline_date, null, 'Invalid date 30 Feb rejected (deadline null)');
+assertTrue(invalidDateDeal.warnings.length > 0, 'Invalid date 30 Feb emits warning');
+const invalidFollowUp = parseFollowUpAnswer('31 Apr', 'deadline_date', passA2);
+assertEqual(invalidFollowUp.deadline_date, null, 'Invalid follow-up date 31 Apr rejected');
+assertTrue(invalidFollowUp.warnings.length > 0, 'Invalid follow-up date 31 Apr emits warning');
+
+// 21. PASS A: Balance equation, materials_list, customer follow-up, legacy migration & hybrid AI trigger
+const matDeal = parseDealTranscript(
+  'Mrs. Deshmukh kitchen painting 10000 total, Asian Paints 3500, Putty 800, 2000 advance',
+  'en-IN'
+);
+assertEqual(matDeal.customer_name, 'Mrs. Deshmukh', 'Customer title Mrs. Deshmukh extracted');
+assertEqual(matDeal.materials_list.length, 2, 'Materials list extracted 2 items');
+const calcReimbursed = computeJobTotals({
+  baseTotal: 10000,
+  addendums: [{ description: 'Door', amount_inr: 2000, timestamp: '2026-11-29T00:00:00Z' }],
+  materialsList: matDeal.materials_list,
+  materialPayer: 'worker_reimbursed',
+  advancePaid: 2000,
+});
+assertEqual(calcReimbursed.total_amount_inr, 16300, 'Worker reimbursed includes 10000 + 2000 + 4300');
+assertEqual(calcReimbursed.balance_due_inr, 14300, 'Worker reimbursed balance = 16300 - 2000 = 14300');
+
+assertEqual(
+  shouldUseCloudRefinement(passA1, 'वॉल पेंटिंग का काम 5000 एडवांस', 'hybrid_ai'),
+  true,
+  'Hybrid AI routes Devanagari transcript cleanly'
+);
+
+const legacyNormalized = normalizeJobRecord({
+  id: 'legacy-1',
+  job_type: 'Hall Painting',
+  total_amount_inr: 4500,
+  advance_paid_inr: 1000,
+  balance_due_inr: 3500,
+  addendums: [],
+  material_payer: 'client',
+  deadline_date: 'Sunday',
+  language: 'hi-IN',
+  confidence_score: 0.95,
+  missing_fields: [],
+  warnings: [],
+  status: 'sent',
+  sha256_hash: null,
+  engine_used: 'local',
+  created_at: '2026-11-28T10:00:00Z',
+  updated_at: '2026-11-28T10:00:00Z',
+} as unknown as JobRecord);
+assertEqual(legacyNormalized.customer_name, '', 'Legacy record normalized with empty customer_name');
+assertEqual(legacyNormalized.advances_log.length, 1, 'Legacy advance migrated into advances_log');
+assertTrue(Boolean(legacyNormalized.worker_name) && Boolean(legacyNormalized.worker_upi), 'Legacy record populated worker defaults');
+
 // 9. SHA-256 cryptographic receipt digest check & silent hybrid fallback
 (async () => {
   const hash1 = await computeDealHash(case1AfterFollowup);
@@ -270,5 +386,184 @@ assertEqual(marathiDateCase.deadline_date, '15 Jan', 'Marathi date 15 जान�
     'hybrid_ai'
   );
   assertEqual(fallbackDeal.engine_used, 'local', 'Hybrid fallback preserves local engine cleanly');
-  console.log('ALL 33 PARSER, DATE, MARATHI, ENGLISH, VAULT, HYBRID & CRYPTO TESTS PASSED');
+
+  // 22. PASS B: Explicit extra/kharchi mode hints, single material parse, & 3 executive PDF exports
+  const matParsed = parseSingleMaterialText('Asian Paints 3500');
+  assertTrue(matParsed !== null, 'Single material parsed');
+  assertEqual(matParsed!.name, 'Asian Paints', 'Material item name parsed');
+  assertEqual(matParsed!.cost_inr, 3500, 'Material item cost = 3500');
+
+  const explicitExtra = parseJobUpdateTranscript('Outer gate polish 1500', passA4, 'extra');
+  assertEqual(explicitExtra.addendums.length, passA4.addendums.length + 1, 'Explicit extra hint adds addendum');
+  assertEqual(explicitExtra.advance_paid_inr, passA4.advance_paid_inr, 'Explicit extra hint preserves advance');
+
+  const explicitKharchi = parseJobUpdateTranscript('1500', explicitExtra, 'kharchi');
+  assertEqual(
+    explicitKharchi.advance_paid_inr,
+    explicitExtra.advance_paid_inr + 1500,
+    'Explicit kharchi hint updates advance_paid_inr'
+  );
+  assertEqual(
+    explicitKharchi.advances_log.length,
+    explicitExtra.advances_log.length + 1,
+    'Explicit kharchi hint appends advances_log'
+  );
+
+  // Executive PDF smoke checks (Agreement, Final Bill with real QR PNG, & Proof of Work)
+  const agreementPdf = exportAgreementPdf(explicitKharchi, { saveToDisk: false });
+  assertTrue(agreementPdf.fileName.startsWith('BoliPatti_Agreement_'), 'Agreement PDF filename valid');
+  assertTrue((await agreementPdf.blob.text()).startsWith('%PDF-'), 'Agreement PDF header valid');
+
+  const finalBillPdf = await exportFinalBillPdf(explicitKharchi, { saveToDisk: false });
+  assertTrue(finalBillPdf.fileName.startsWith('BoliPatti_FinalBill_'), 'Final Bill PDF filename valid');
+  assertTrue((await finalBillPdf.blob.text()).startsWith('%PDF-'), 'Final Bill PDF header valid');
+
+  const proofPdf = exportProofOfWorkPdf(explicitKharchi, { saveToDisk: false });
+  assertTrue(proofPdf.fileName.startsWith('BoliPatti_ProofOfWork_'), 'Proof of Work PDF filename valid');
+  assertTrue((await proofPdf.blob.text()).startsWith('%PDF-'), 'Proof of Work PDF header valid');
+
+  // 23. Voice engine segment deduplication & Hindi Devanagari tens / Rupee formatting
+  assertEqual(
+    mergeSpeechSegments([
+      'Teen din',
+      'Teen din ka hall painting',
+      'Teen din ka hall painting 25000',
+    ]),
+    'Teen din ka hall painting 25000',
+    'Deduplicates cumulative Android Chrome continuous results'
+  );
+  assertEqual(
+    mergeSpeechSegments(['Sharma ji ke ghar 25000 ka', 'ka kul kaam 5000 advance']),
+    'Sharma ji ke ghar 25000 ka kul kaam 5000 advance',
+    'Merges word-boundary overlap across restarted sessions'
+  );
+  assertTrue(
+    formatSpeechErrorMessage('network', false).includes('Chrome'),
+    'Network error gives clear Chrome/Brave/Hybrid guidance'
+  );
+
+  const hindiSpoken = parseDealTranscript(
+    'हॉल पेंटिंग ₹25,000 टोटल 5000 एडवांस पचीस तारीख तक',
+    'hi-IN'
+  );
+  assertEqual(hindiSpoken.total_amount_inr, 25000, 'Google STT ₹25,000 parsed cleanly');
+  assertEqual(hindiSpoken.advance_paid_inr, 5000, 'Hindi advance parsed alongside ₹ total');
+
+  const hindiWordSpoken = parseDealTranscript('वॉल पेंटिंग पच्चीस हजार कुल पांच हजार एडवांस', 'hi-IN');
+  assertEqual(hindiWordSpoken.total_amount_inr, 25000, 'Hindi words पच्चीस हजार = 25000');
+  assertEqual(hindiWordSpoken.advance_paid_inr, 5000, 'Hindi words पांच हजार = 5000');
+
+  // 24. Simulated continuous Web Speech runtime tests (premature onend auto-restart, language fallback, manual stop)
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  try {
+    const instances: Array<{
+      lang: string;
+      continuous: boolean;
+      interimResults: boolean;
+      onstart: ((ev: Event) => void) | null;
+      onresult: ((ev: unknown) => void) | null;
+      onerror: ((ev: unknown) => void) | null;
+      onend: ((ev: Event) => void) | null;
+      start: () => void;
+      stop: () => void;
+      abort: () => void;
+    }> = [];
+
+    class MockSpeechRecognition {
+      lang = 'hi-IN';
+      continuous = false;
+      interimResults = false;
+      maxAlternatives = 1;
+      onstart: ((ev: Event) => void) | null = null;
+      onresult: ((ev: unknown) => void) | null = null;
+      onerror: ((ev: unknown) => void) | null = null;
+      onend: ((ev: Event) => void) | null = null;
+      start() {
+        instances.push(this);
+        this.onstart?.({} as Event);
+      }
+      stop() {
+        this.onend?.({} as Event);
+      }
+      abort() {
+        this.onend?.({} as Event);
+      }
+    }
+
+    (globalThis as { window: unknown }).window = {
+      isSecureContext: true,
+      location: { hostname: 'localhost' },
+      SpeechRecognition: MockSpeechRecognition,
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      setInterval: globalThis.setInterval.bind(globalThis),
+      clearInterval: globalThis.clearInterval.bind(globalThis),
+    };
+
+    // Test A: Premature onend mid-sentence triggers automatic seamless restart without truncating
+    const interimSnapshots: string[] = [];
+    const autoRestartResult = await new Promise<string>((resolve, reject) => {
+      startSpeechRecognition({
+        lang: 'mr-IN',
+        continuous: true,
+        silenceTimeoutMs: 320,
+        onInterim: (t) => interimSnapshots.push(t),
+        onFinal: (t) => resolve(t),
+        onError: (err) => reject(new Error(`Unexpected error: ${err}`)),
+      });
+
+      // Trigger mr-IN -> hi-IN language fallback on instance 0
+      instances[0].onerror?.({ error: 'language-not-supported' });
+      assertEqual(instances.length, 2, 'Locale fallback created second recognition instance');
+      assertEqual(instances[1].lang, 'hi-IN', 'mr-IN fell back cleanly to hi-IN');
+
+      // Instance 1 emits first clause then prematurely ends after 30ms pause
+      instances[1].onresult?.({
+        resultIndex: 0,
+        results: [{ isFinal: true, length: 1, 0: { transcript: 'वॉल पेंटिंग का काम 5000 एडवांस', confidence: 0.9 } }],
+      });
+      setTimeout(() => {
+        instances[1].onend?.({} as Event);
+      }, 30);
+
+      // Instance 2 should auto-restart seamlessly (~50ms later) and receive second clause
+      setTimeout(() => {
+        instances[2].onresult?.({
+          resultIndex: 0,
+          results: [{ isFinal: true, length: 1, 0: { transcript: '25000 का कुल काम सामान साहब देंगे', confidence: 0.92 } }],
+        });
+      }, 130);
+    });
+
+    assertTrue(instances.length >= 3, 'Auto-restarted seamlessly into a 3rd recognition instance');
+    const parsedVoice = parseDealTranscript(autoRestartResult, 'mr-IN');
+    assertEqual(parsedVoice.total_amount_inr, 25000, 'Restarted voice sentence kept total 25000');
+    assertEqual(parsedVoice.advance_paid_inr, 5000, 'Restarted voice sentence kept advance 5000');
+    assertEqual(parsedVoice.material_payer, 'client', 'Restarted voice sentence kept material payer');
+
+    // Test B: Manual stop flushes latest interim/final words without losing speech
+    const baseLen = instances.length;
+    const manualResult = await new Promise<string>((resolve) => {
+      const ctrl = startSpeechRecognition({
+        lang: 'en-IN',
+        continuous: true,
+        silenceTimeoutMs: 2500,
+        onFinal: (t) => resolve(t),
+      });
+      instances[baseLen].onresult?.({
+        resultIndex: 0,
+        results: [{ isFinal: false, length: 1, 0: { transcript: 'Kitchen painting 12000 total', confidence: 0.9 } }],
+      });
+      ctrl?.stop();
+    });
+    assertEqual(manualResult, 'Kitchen painting 12000 total', 'Manual stop flushes interim transcript cleanly');
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  }
+
+  console.log('ALL 75+ PARSER, RUNTIME SPEECH, PASS A, PASS B, PDF/QR, MARATHI, ENGLISH, VAULT, HYBRID & CRYPTO TESTS PASSED');
 })();

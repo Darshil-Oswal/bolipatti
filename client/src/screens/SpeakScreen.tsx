@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
-  CheckCircle2,
+  AlertTriangle,
   Handshake,
+  Info,
   Keyboard,
   Pencil,
   PlusCircle,
@@ -12,10 +13,14 @@ import {
 import type { AppLanguage, EngineMode, JobRecord } from '../types/job';
 import { parseDealHybrid } from '../engine/hybridRouter';
 import {
+  formatSpeechErrorMessage,
+  getBrowserSpeechHint,
   isSpeechRecognitionSupported,
   playConfirmChime,
   startSpeechRecognition,
+  stopSpeaking,
   type SpeechController,
+  type VoiceEngineKind,
 } from '../engine/speech';
 import { MicOrb } from '../components/MicOrb';
 import { QuickCheckSheet } from '../components/QuickCheckSheet';
@@ -52,13 +57,21 @@ export function SpeakScreen({
   onAskEarnings,
 }: SpeakScreenProps) {
   const [isListening, setIsListening] = useState(false);
+  const [isFinishing, setIsFinishing] = useState(false);
+  const [voiceEngine, setVoiceEngine] = useState<VoiceEngineKind>('web_speech');
+  const [micVolume, setMicVolume] = useState(0);
   const [transcript, setTranscript] = useState('');
   const [showTypeEditor, setShowTypeEditor] = useState(false);
   const [typedDraft, setTypedDraft] = useState('');
   const [activeDeal, setActiveDeal] = useState<JobRecord | null>(null);
-  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [statusErrorNotice, setStatusErrorNotice] = useState<string | null>(null);
 
   const speechCtrlRef = useRef<SpeechController | null>(null);
+  const allowCloudAudio = engineMode === 'hybrid_ai';
+  const browserHint = useMemo(
+    () => getBrowserSpeechHint(allowCloudAudio),
+    [allowCloudAudio]
+  );
 
   useEffect(() => {
     return () => {
@@ -73,48 +86,63 @@ export function SpeakScreen({
     setTranscript(clean);
     const parsed = await parseDealHybrid(clean, language, engineMode);
     playConfirmChime();
-    setStatusNotice(null);
+    setStatusErrorNotice(null);
     setActiveDeal(parsed);
   };
 
   const handleToggleMic = () => {
     if (isListening) {
+      setIsFinishing(true);
       speechCtrlRef.current?.stop();
-      setIsListening(false);
       return;
     }
 
-    setStatusNotice(null);
+    stopSpeaking();
+    setStatusErrorNotice(null);
+    setIsFinishing(false);
+    setMicVolume(0);
 
-    if (!isSpeechRecognitionSupported()) {
+    if (!isSpeechRecognitionSupported() && !allowCloudAudio) {
       setShowTypeEditor(true);
-      setStatusNotice('Voice mic is unavailable in this browser — type or tap New Deal.');
+      setStatusErrorNotice(
+        browserHint ?? formatSpeechErrorMessage('unsupported', allowCloudAudio)
+      );
       return;
     }
 
     const ctrl = startSpeechRecognition({
       lang: language,
-      continuous: false,
+      continuous: true,
+      silenceTimeoutMs: 2500,
+      allowCloudAudioFallback: allowCloudAudio,
       onStart: () => {
         setIsListening(true);
+        setIsFinishing(false);
         setTranscript('');
       },
+      onModeChange: (mode) => setVoiceEngine(mode),
+      onVolume: (lvl) => setMicVolume(lvl),
       onInterim: (text) => setTranscript(text),
       onFinal: (text) => {
         setIsListening(false);
-        processTranscript(text);
+        setIsFinishing(false);
+        setMicVolume(0);
+        void processTranscript(text);
       },
       onError: (err) => {
         setIsListening(false);
-        if (err === 'not-allowed' || err === 'service-not-allowed') {
+        setIsFinishing(false);
+        setMicVolume(0);
+        if (err !== 'aborted') {
           setShowTypeEditor(true);
-          setStatusNotice('Microphone permission denied — use "Type or edit" below.');
-        } else if (err !== 'aborted') {
-          setShowTypeEditor(true);
-          setStatusNotice('Could not hear clearly — try again or type your deal.');
+          setStatusErrorNotice(formatSpeechErrorMessage(err, allowCloudAudio));
         }
       },
-      onEnd: () => setIsListening(false),
+      onEnd: () => {
+        setIsListening(false);
+        setIsFinishing(false);
+        setMicVolume(0);
+      },
     });
 
     speechCtrlRef.current = ctrl;
@@ -124,20 +152,24 @@ export function SpeakScreen({
     if (isListening) {
       speechCtrlRef.current?.abort();
       setIsListening(false);
+      setIsFinishing(false);
+      setMicVolume(0);
     }
     setShowTypeEditor(false);
     setTypedDraft(DEMO_DEAL_TRANSCRIPT);
-    processTranscript(DEMO_DEAL_TRANSCRIPT);
+    void processTranscript(DEMO_DEAL_TRANSCRIPT);
   };
 
   const handleDemoAddAdvance = () => {
     if (isListening) {
       speechCtrlRef.current?.abort();
       setIsListening(false);
+      setIsFinishing(false);
+      setMicVolume(0);
     }
     setShowTypeEditor(false);
     setTranscript(DEMO_ADVANCE_TRANSCRIPT);
-    setStatusNotice(null);
+    setStatusErrorNotice(null);
     void onApplyAdvanceUpdate(DEMO_ADVANCE_TRANSCRIPT);
   };
 
@@ -145,38 +177,67 @@ export function SpeakScreen({
     e.preventDefault();
     if (!typedDraft.trim()) return;
     setShowTypeEditor(false);
-    processTranscript(typedDraft);
+    void processTranscript(typedDraft);
   };
 
   const handleLockAndSend = (finalDeal: JobRecord) => {
     setActiveDeal(null);
-    setStatusNotice(null);
+    setStatusErrorNotice(null);
     void onLockDeal(finalDeal);
   };
 
   return (
-    <div className="flex flex-1 flex-col items-center px-5 pb-6 pt-3">
+    <div className="flex flex-1 flex-col items-center px-5 pb-10 pt-2">
       <div className="text-center">
-        <h1 className="text-[25px] font-bold tracking-tight text-bp-navy">
+        <h1 className="text-[24px] font-bold tracking-tight text-bp-navy">
           Speak naturally...
         </h1>
-        <p className="mt-1 text-xs font-medium text-bp-slate">
+        <p className="mt-0.5 text-xs font-medium text-bp-slate">
           {SUBTITLE_BY_LANG[language]}
         </p>
       </div>
 
       {/* Central 96px Glowing Emerald Mic Orb */}
-      <div className="my-4">
+      <div className="mt-2.5 mb-1.5 flex flex-col items-center">
         <MicOrb
           size="lg"
           isListening={isListening}
           onClick={handleToggleMic}
           ariaLabel={isListening ? 'Stop recording deal' : 'Speak deal'}
         />
+        {isListening && (
+          <p className="mt-1 text-center text-[11px] font-semibold text-bp-emerald">
+            {isFinishing
+              ? 'Finishing transcript...'
+              : voiceEngine === 'cloud_audio'
+                ? 'AI Audio recording live — tap orb when done'
+                : 'Mic live — pauses won\'t cut off • Tap orb to finish'}
+          </p>
+        )}
       </div>
 
+      {/* Browser hint tooltip for Firefox/Safari/non-Chrome browsers */}
+      {browserHint && (
+        <div
+          role="note"
+          className="mb-3 flex w-full items-center justify-between gap-2 rounded-xl border border-bp-amberSoft/70 bg-bp-amberBg/80 px-3 py-2 text-[11px] font-medium text-bp-amberText"
+        >
+          <span className="flex items-center gap-1.5">
+            <Info className="h-3.5 w-3.5 shrink-0" />
+            <span>{browserHint}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setShowTypeEditor(true)}
+            className="shrink-0 rounded-full bg-white px-2.5 py-0.5 text-[10px] font-bold text-bp-navy shadow-sm"
+          >
+            Type
+          </button>
+        </div>
+      )}
+
       {/* Live Transcript Floating Card with Speech Bubble Pointer */}
-      <div className="relative w-full rounded-2xl border border-bp-border/80 bg-white p-4 shadow-card">
+      <div className="relative mt-1 w-full rounded-2xl border border-bp-border/80 bg-white p-4 shadow-card">
         <span
           aria-hidden="true"
           className="absolute -top-2 left-1/2 h-3.5 w-3.5 -translate-x-1/2 rotate-45 border-l border-t border-bp-border/80 bg-white"
@@ -184,7 +245,7 @@ export function SpeakScreen({
 
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-semibold text-bp-slate">
-            {isListening ? 'Listening...' : 'Live transcript'}
+            {isListening ? 'Listening (auto-stops after 2.5s silence)...' : 'Live transcript'}
           </span>
           <button
             type="button"
@@ -211,41 +272,28 @@ export function SpeakScreen({
               transcript ? 'text-bp-navy' : 'text-bp-slate/75'
             }`}
           >
-            {transcript || 'Hall painting, 3 days, ₹4,500, ₹1000 advance...'}
+            {transcript || 'Sharma ji ke ghar hall painting, 25000 total, 5000 advance...'}
           </p>
 
-          {/* Animated Waveform Bars */}
+          {/* Real-Time Hardware Mic Volume Waveform Bars */}
           <div
             aria-hidden="true"
             className="flex h-8 shrink-0 items-center gap-[3px]"
           >
-            {WAVE_BARS.map((heightRatio, idx) => (
-              <motion.span
-                key={idx}
-                className="w-[3px] rounded-full bg-bp-emerald"
-                animate={
-                  isListening
-                    ? {
-                        height: [
-                          `${Math.round(heightRatio * 14)}px`,
-                          `${Math.round(heightRatio * 28)}px`,
-                          `${Math.round(heightRatio * 12)}px`,
-                        ],
-                      }
-                    : { height: `${Math.round(heightRatio * 22)}px` }
-                }
-                transition={
-                  isListening
-                    ? {
-                        duration: 0.65,
-                        repeat: Infinity,
-                        delay: idx * 0.08,
-                        ease: 'easeInOut',
-                      }
-                    : { duration: 0.2 }
-                }
-              />
-            ))}
+            {WAVE_BARS.map((heightRatio, idx) => {
+              const liveBoost = isListening
+                ? Math.max(0.28, Math.min(1, 0.25 + micVolume * 1.15))
+                : 0.72;
+              const targetHeight = Math.round(heightRatio * liveBoost * 30);
+              return (
+                <motion.span
+                  key={idx}
+                  className="w-[3px] rounded-full bg-bp-emerald"
+                  animate={{ height: `${Math.max(5, targetHeight)}px` }}
+                  transition={{ duration: 0.09, ease: 'easeOut' }}
+                />
+              );
+            })}
           </div>
         </div>
 
@@ -263,12 +311,12 @@ export function SpeakScreen({
                 rows={2}
                 value={typedDraft}
                 onChange={(e) => setTypedDraft(e.target.value)}
-                placeholder="Type any Hinglish / Marathlish deal, e.g. sawa chaar hazar..."
+                placeholder="Type Hindi, Marathi, or Hinglish deal (e.g. वॉल पेंटिंग 25000 कुल, 5000 एडवांस)..."
                 className="w-full resize-none rounded-xl border border-bp-border bg-bp-cream/60 px-3 py-2 text-sm text-bp-navy placeholder:text-bp-slate/60 focus:border-bp-emerald focus:outline-none"
               />
               <div className="mt-2 flex items-center justify-between gap-2">
                 <span className="text-[11px] text-bp-slate">
-                  Try: &ldquo;sawa chaar hazar, kharchi 1000&rdquo;
+                  Try: &ldquo;Sharma ji hall painting 25000 total, 5000 advance&rdquo;
                 </span>
                 <button
                   type="submit"
@@ -282,6 +330,22 @@ export function SpeakScreen({
           )}
         </AnimatePresence>
       </div>
+
+      {/* Inline Voice Diagnostic Alert right below card when mic errors */}
+      <AnimatePresence>
+        {statusErrorNotice && (
+          <motion.div
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 6 }}
+            role="alert"
+            className="mt-3 flex w-full items-start gap-2 rounded-2xl border border-amber-300 bg-bp-amberBg px-3.5 py-2.5 text-xs font-medium text-bp-amberText"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>{statusErrorNotice}</span>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Three 1-Click Quick-Demo Chips matching 01-speak.png */}
       <div className="mt-4 flex w-full flex-wrap items-center gap-2.5">
@@ -319,27 +383,13 @@ export function SpeakScreen({
         )}
       </div>
 
-      {/* Inline status / Step 1 confirmation toast */}
-      <AnimatePresence>
-        {statusNotice && (
-          <motion.div
-            initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 6 }}
-            className="mt-3 flex w-full items-start gap-2 rounded-2xl border border-bp-emerald/25 bg-bp-mint/70 px-3.5 py-2.5 text-xs font-medium text-bp-mintText"
-          >
-            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-bp-emerald" />
-            <span>{statusNotice}</span>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
       {/* QuickCheckSheet Slide-up Modal */}
       <AnimatePresence>
         {activeDeal && (
           <QuickCheckSheet
             deal={activeDeal}
             language={language}
+            engineMode={engineMode}
             onUpdateDeal={setActiveDeal}
             onLockAndSend={handleLockAndSend}
             onClose={() => setActiveDeal(null)}

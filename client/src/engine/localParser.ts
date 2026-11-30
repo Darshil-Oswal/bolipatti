@@ -1,10 +1,21 @@
-import type { Addendum, AppLanguage, JobRecord } from '../types/job';
+import {
+  computeJobTotals,
+  getBaseTotalInr,
+  type Addendum,
+  type AdvanceLogEntry,
+  type AppLanguage,
+  type JobRecord,
+  type MaterialItem,
+  type MaterialPayer,
+} from '../types/job';
+import { getWorkerProfile } from '../store/vaultDb';
 
 export type FollowUpField =
   | 'material_payer'
   | 'total_amount_inr'
   | 'advance_paid_inr'
-  | 'deadline_date';
+  | 'deadline_date'
+  | 'customer_name';
 
 const DEVANAGARI_DIGITS: Record<string, string> = {
   '०': '0',
@@ -49,24 +60,25 @@ const DEVANAGARI_WORD_MAP: [RegExp, string][] = [
   [/आठ/g, ' aath '],
   [/नौ|नऊ/g, ' nau '],
   [/दस|दहा/g, ' das '],
-  [/अकरा/g, ' gyarah '],
-  [/बारा/g, ' barah '],
-  [/पंधरा/g, ' pandrah '],
-  [/वीस/g, ' bees '],
-  [/पंचवीस/g, ' pachis '],
+  [/अकरा|ग्यारह/g, ' gyarah '],
+  [/बारा|बारह/g, ' barah '],
+  [/पंधरा|पंद्रह/g, ' pandrah '],
+  [/वीस|बीस/g, ' bees '],
+  [/पंचवीस|पच्चीस|पचीस/g, ' pachis '],
   [/तीस/g, ' tees '],
-  [/चाळीस/g, ' chalis '],
-  [/पन्नास/g, ' pachas '],
+  [/चाळीस|चालीस/g, ' chalis '],
+  [/पन्नास|पचास/g, ' pachas '],
   [/साठ/g, ' saath '],
   [/सत्तर/g, ' sattar '],
-  [/ऐंशी/g, ' assi '],
-  [/नव्वद/g, ' nabbe '],
-  [/रुपये|रुपए|रुपया|रुपयांचे|रुपयांचा|रुपयांची|रुपयात/g, ' rupaye '],
-  [/अॅडव्हान्स|अडव्हान्स|एडवांस|आगाऊ|उचल/g, ' advance '],
+  [/ऐंशी|अस्सी/g, ' assi '],
+  [/नव्वद|नब्बे/g, ' nabbe '],
+  [/रुपये|रुपए|रुपया|रुपयांचे|रुपयांचा|रुपयांची|रुपयात|(?<![\u0900-\u097F])रु\.?(?![\u0900-\u097F])/g, ' rupaye '],
+  [/एडवांस|एडवान्स|अॅडव्हान्स|अडव्हान्स|आगाऊ|उचल/g, ' advance '],
   [/खर्ची/g, ' kharchi '],
   [/बयाना|बयाणा/g, ' bayana '],
   [/पेशगी/g, ' peshgi '],
-  [/मिला|मिले|मिळाले|मिळाली|मिळाला|मिळालेले|घेतले|दिले|दिला|दिली|पोचले/g, ' mila '],
+  [/टोकन/g, ' token '],
+  [/मिला|मिले|मिळाले|मिळाली|मिळाला|मिळालेले|घेतले|दिले|दिला|दिली|पोचले|दिया|दिए/g, ' mila '],
   [/रविवार/g, ' sunday '],
   [/सोमवार/g, ' monday '],
   [/मंगळवार|मंगलवार/g, ' tuesday '],
@@ -77,7 +89,7 @@ const DEVANAGARI_WORD_MAP: [RegExp, string][] = [
   [/पुढच्या\s+आठवड्यात/g, ' next week '],
   [/या\s+आठवड्यात/g, ' this week '],
   [/जनवरी|जानेवारी/g, ' jan '],
-  [/फरवरी|फेब्रुवारी/g, ' feb '],
+  [/फरवरी|फरबरी|फेब्रुवारी/g, ' feb '],
   [/मार्च/g, ' mar '],
   [/अप्रैल|एप्रिल/g, ' apr '],
   [/(?<![\u0900-\u097F])(?:मई|मे)(?![\u0900-\u097F])/g, ' may '],
@@ -96,18 +108,20 @@ const DEVANAGARI_WORD_MAP: [RegExp, string][] = [
   [/तक|पर्यंत/g, ' tak '],
   [/खत्म|खतम|पूर्ण|संपेल/g, ' khatam '],
   [/रंगकाम|पेंटिंग|रंगवायचे|रंगवायचं|रंगवणं/g, ' painting '],
+  [/पेंट/g, ' paint '],
   [/सुतारकाम|फर्निचर/g, ' carpentry '],
   [/काम/g, ' kaam '],
   [/हॉल/g, ' hall '],
   [/स्वयंपाकघर|किचन/g, ' kitchen '],
   [/बेडरूम/g, ' bedroom '],
   [/बाथरूम/g, ' bathroom '],
-  [/बाल्कनी/g, ' balcony '],
+  [/बाल्कनी|बालकनी/g, ' balcony '],
   [/दुकान|शॉप/g, ' shop '],
   [/घरमालक|घरवाले/g, ' malik '],
   [/घर/g, ' ghar '],
-  [/भिंत/g, ' wall '],
-  [/दरवाजा/g, ' darwaza '],
+  [/वॉल|दीवार|भिंत/g, ' wall '],
+  [/बाहर/g, ' bahar '],
+  [/दरवाजा|दरवाज़ा/g, ' darwaza '],
   [/वायरिंग|लाईट|लाइट/g, ' wiring '],
   [/प्लंबिंग|नळ/g, ' plumbing '],
   [/फरशी|टाईल्स/g, ' tiles '],
@@ -126,14 +140,36 @@ const DEVANAGARI_WORD_MAP: [RegExp, string][] = [
   [/(?<![\u0900-\u097F])(?:मैं|हम)(?![\u0900-\u097F])/g, ' main '],
   [/(?<![\u0900-\u097F])मी(?![\u0900-\u097F])/g, ' mi '],
   [/(?<![\u0900-\u097F])में(?![\u0900-\u097F])/g, ' mein '],
+  [/(?<![\u0900-\u097F])का(?![\u0900-\u097F])/g, ' ka '],
+  [/(?<![\u0900-\u097F])की(?![\u0900-\u097F])/g, ' ki '],
+  [/(?<![\u0900-\u097F])के(?![\u0900-\u097F])/g, ' ke '],
+  [/(?<![\u0900-\u097F])से(?![\u0900-\u097F])/g, ' se '],
   [/खुद|स्वतः|स्वत:/g, ' khud '],
   [/खूप|खुप/g, ' khup '],
   [/वर्कर|पेंटर|कारीगर|मिस्त्री/g, ' worker '],
-  [/सामान|सामग्री/g, ' saman '],
+  [/सामान|सामन|सामग्री/g, ' saman '],
   [/दूंगा|दूँगा|दूंगी|देईन/g, ' dunga '],
   [/देणार|देगा|देंगे|देगी|देतील/g, ' dega '],
-  [/टोटल|कुल|एकूण|ठरले|ठरलं|ठरली/g, ' total '],
-  [/एक्स्ट्रा|जादा|अतिरिक्त|वेगळे|वाढीव/g, ' extra '],
+  [/टोटल|एकूण|ठरले|ठरलं|ठरली/g, ' total '],
+  [/कुल/g, ' kul '],
+  [/डील|ठेका/g, ' deal '],
+  [/रेट|दर/g, ' rate '],
+  [/बेस/g, ' base '],
+  [/बिल/g, ' bill '],
+  [/बाकी|बकाया|शिल्लक/g, ' baaki '],
+  [/अतिरिक्त|एक्स्ट्रा|जादा|ज्यादा|वेगळे|वाढीव/g, ' extra '],
+  [/ऐड|एड/g, ' add '],
+  [/जोड़ो|जोड़|जोड|जोडून/g, ' jodo '],
+  [/बढ़ाओ|बढ़ा|वाढव|वाढवा/g, ' badha '],
+  [/अलग\s+से/g, ' alag se '],
+  [/भी/g, ' bhi '],
+  [/और/g, ' aur '],
+  [/करने|करना/g, ' karne '],
+  [/बोला|बोले|सांगितले|सांगितलं/g, ' bola '],
+  [/करो/g, ' karo '],
+  [/के\s+साथ/g, ' ke saath '],
+  [/उन्होंने|इन्होंने|उसने/g, ' unhone '],
+  [/इसलिए/g, ' isliye '],
 ];
 
 const CARDINAL_WORDS: Record<string, number> = {
@@ -299,7 +335,7 @@ const TIME_OR_DIM_UNITS = new Set([
   'kg',
 ]);
 
-const ADVANCE_KEYWORDS = [
+const ADVANCE_CUES = new Set([
   'advance',
   'kharchi',
   'token',
@@ -318,44 +354,90 @@ const ADVANCE_KEYWORDS = [
   'given',
   'got',
   'collected',
-];
+]);
 
-const EXTRA_KEYWORDS = [
-  'extra',
-  'aur kaam',
-  'alag se',
-  'balcony',
-  'switch',
-  'addendum',
-  'badha',
-  'jod',
-  'plus',
-  'additional',
-  'added',
-];
-
-const EXPLICIT_TOTAL_KEYWORDS = [
+const STRONG_TOTAL_CUES = new Set([
   'total',
   'kul',
+  'deal',
+  'rate',
+  'base',
+  'bill',
   'poora',
   'pura',
-  'rate',
-  'bill',
-  'deal',
   'tay',
   'contract',
   'final',
   'agreed',
   'worth',
   'quote',
-];
+]);
+
+const WEAK_TOTAL_CUES = new Set(['kaam', 'work']);
+
+const BALANCE_CUES = new Set([
+  'baaki',
+  'baki',
+  'bakaya',
+  'balance',
+  'pending',
+  'remaining',
+  'left',
+  'dues',
+]);
+
+const EXTRA_SINGLE_CUES = new Set([
+  'extra',
+  'add',
+  'jodo',
+  'jod',
+  'badha',
+  'plus',
+  'additional',
+  'added',
+  'addendum',
+  'balcony',
+  'switch',
+  'darwaza',
+  'darwaja',
+  'bhi',
+]);
+
+const FILLER_CONNECTORS = new Set([
+  'rupaye',
+  'rupees',
+  'rs',
+  'inr',
+  'ka',
+  'ki',
+  'ke',
+  'ko',
+  'se',
+  'mein',
+  'me',
+  'for',
+  'of',
+  'on',
+  'by',
+  'hai',
+  'tha',
+  'hua',
+  'karo',
+]);
+
+const KNOWN_MATERIAL_ITEM_PATTERN =
+  /\b(asian\s*paints?|berger|nerolac|dulux|birla|jk\s*wall|putty|primer|distemper|emulsion|enamel|apex|tractor|thinner|turpentine|sandpaper|regmal|brush|roller|cement|sand|gitti|adhesive|grout|socket|mcb|conduit|elbow|tee|valve|washer|plywood|sunmica|fevicol|hinges|screws?|nails?)\b/i;
 
 const CLIENT_MATERIAL_PATTERNS: RegExp[] = [
-  /\b(client|madam|sir|malik|maalik|customer|gharwale|ghar\s+wale|unka|unki|unke|unko|owner|homeowner|house\s*owner|party|seth|sahab|saheb|woh|wo)\b/i,
+  /\b(client|madam|sir|malik|maalik|customer|gharwale|ghar\s+wale|unka|unki|unke|unko|owner|homeowner|house\s*owner|party|seth|sahab|saheb|saab)\b/i,
   /\b(bina\s+material|without\s+materials?|labou?r\s+only|only\s+labou?r|sirf\s+majdoori|fakat\s+majuri)\b/i,
   /\b(materials?|paint|saman|saaman|samagri)\s+(?:by|from|on)\s+(?:client|customer|owner|homeowner|sir|madam|them)\b/i,
-  /\b(paint|saman|saaman|material|samagri)\s+(client|madam|sir|malik|sahab|saheb|customer|unka|unki|unke|gharwale)\b/i,
+  /\b(paint|saman|saaman|material|samagri)\s+(client|madam|sir|malik|sahab|saheb|saab|customer|unka|unki|unke|gharwale)\b/i,
   /\b(he|she|they)\s+(?:will\s+)?(?:pay|provide|buy|bring)\b/i,
+];
+
+const WORKER_REIMBURSED_PATTERNS: RegExp[] = [
+  /\b(alag\s+se\s+(?:saman|material)|saman\s+(?:ka\s+)?bill|material\s+bill|materials?\s+reimburs|reimburs\w*|bill\s+alag|saman\s+extra|material\s+extra)\b/i,
 ];
 
 const WORKER_MATERIAL_PATTERNS: RegExp[] = [
@@ -365,11 +447,86 @@ const WORKER_MATERIAL_PATTERNS: RegExp[] = [
   /\b(?:i|we)\s+(?:will\s+|'ll\s+)?(?:pay|provide|buy|bring)\b|\b(?:from\s+)?my\s+side\b|\bby\s+me\b|\bon\s+me\b/i,
 ];
 
+const NON_CUSTOMER_WORDS = new Set([
+  'sir', 'madam', 'mam', 'malik', 'maalik', 'client', 'customer', 'owner', 'homeowner',
+  'party', 'worker', 'painter', 'plumber', 'electrician', 'carpenter', 'mistri', 'seth',
+  'sahab', 'saheb', 'saman', 'saaman', 'material', 'materials', 'paint', 'painting',
+  'kaam', 'work', 'hall', 'wall', 'kitchen', 'bathroom', 'bedroom', 'balcony', 'shop',
+  'room', 'darwaza', 'darwaja', 'door', 'gate', 'ghar', 'house', 'flat', 'office',
+  'total', 'kul', 'advance', 'kharchi', 'token', 'peshgi', 'bayana', 'balance', 'baaki',
+  'pays', 'pay', 'will', 'dega', 'denga', 'denge', 'degi', 'dunga', 'mila', 'mile',
+  'ka', 'ki', 'ke', 'ko', 'se', 'ne', 'mein', 'me', 'hai', 'tha', 'ho', 'mera', 'tera',
+  'unka', 'unki', 'unke', 'uska', 'aaj', 'kal', 'today', 'tomorrow', 'sunday', 'monday',
+  'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'rupaye', 'rupees', 'rs',
+  'din', 'day', 'days', 'divas', 'hafta', 'hafte', 'week', 'weeks', 'mahina', 'mahine',
+  'month', 'months', 'saal', 'year', 'ghanta', 'ghante', 'hour', 'hours', 'subah', 'sham',
+  'raat', 'dophar', 'morning', 'evening', 'night', 'upar', 'neeche', 'niche', 'andar',
+  'bahar', 'aage', 'piche', 'peeche', 'samne', 'front', 'back', 'main', 'first', 'second',
+  'third', 'ground', 'top', 'extra', 'add', 'alag', 'aur', 'and', 'with', 'without',
+  'new', 'old', 'naya', 'purana', 'full', 'half', 'pura', 'poora', 'aadha', 'sawa',
+  'saade', 'dedh', 'ek', 'do', 'teen', 'chaar', 'char', 'paanch', 'panch', 'chhe', 'saat',
+  'aath', 'nau', 'das', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight',
+  'nine', 'ten', 'hazar', 'hazaar', 'sau', 'lakh', 'plumbing', 'wiring', 'repair', 'fitting',
+  'सामान', 'सामन', 'पेंट', 'पेंटिंग', 'काम', 'कुल', 'एडवांस', 'खर्ची', 'सर', 'मैडम',
+  'साहब', 'मालिक', 'क्लाइंट', 'ग्राहक', 'त्यांचे', 'मेरा', 'हमारा', 'माझं', 'देंगे',
+  'दिन', 'दिवस', 'महीना', 'हफ्ता', 'साल', 'ऊपर', 'नीचे', 'बाहर', 'अंदर', 'सामने',
+]);
+
+const MONTH_MAP: Record<string, string> = {
+  jan: 'Jan',
+  january: 'Jan',
+  feb: 'Feb',
+  february: 'Feb',
+  mar: 'Mar',
+  march: 'Mar',
+  apr: 'Apr',
+  april: 'Apr',
+  may: 'May',
+  jun: 'Jun',
+  june: 'Jun',
+  jul: 'Jul',
+  july: 'Jul',
+  aug: 'Aug',
+  august: 'Aug',
+  sep: 'Sep',
+  sept: 'Sep',
+  september: 'Sep',
+  oct: 'Oct',
+  october: 'Oct',
+  nov: 'Nov',
+  november: 'Nov',
+  dec: 'Dec',
+  december: 'Dec',
+};
+
+const MAX_DAYS_IN_MONTH: Record<string, number> = {
+  Jan: 31,
+  Feb: 29,
+  Mar: 31,
+  Apr: 30,
+  May: 31,
+  Jun: 30,
+  Jul: 31,
+  Aug: 31,
+  Sep: 30,
+  Oct: 31,
+  Nov: 30,
+  Dec: 31,
+};
+
 interface AmountMention {
   value: number;
   startTokenIdx: number;
   endTokenIdx: number;
   isTimeOrDim: boolean;
+}
+
+type MentionRole = 'advance' | 'total_strong' | 'total_weak' | 'extra' | 'balance' | 'material' | 'unclassified';
+
+interface DateExtractionResult {
+  date: string | null;
+  warning: string | null;
+  attemptedInvalid: boolean;
 }
 
 export function normalizeText(input: string): string {
@@ -427,6 +584,12 @@ function parseCompoundBaseAt(
 
 function isClauseSeparator(tok: string): boolean {
   return tok === ',' || tok === ';' || tok === '.' || tok === '!' || tok === '?';
+}
+
+function isMonthOrTarikhToken(tok: string): boolean {
+  return /^(jan|january|feb|february|mar|march|apr|april|may|jun|june|jul|july|aug|august|sep|sept|september|oct|october|nov|november|dec|december|tarikh)$/i.test(
+    tok
+  );
 }
 
 /**
@@ -487,7 +650,7 @@ function extractAmountMentions(normalized: string): AmountMention[] {
 
       const unitTok = tokens[endIdx + 1] ?? '';
       if (multiplierBase > 0 && (unitTok === 'hazar' || unitTok === 'hazaar')) {
-        let total = Math.round(multiplierBase * 1000);
+        const total = Math.round(multiplierBase * 1000);
         endIdx += 1;
         mentions.push({
           value: total,
@@ -512,7 +675,6 @@ function extractAmountMentions(normalized: string): AmountMention[] {
         continue;
       }
 
-      // "sawa sau" = 125, "saade sau" / "dedh sau" = 150, "dhai sau" = 250
       if ((tok === 'sawa' || tok === 'savva') && (tokens[i + 1] === 'sau' || tokens[i + 1] === 'so')) {
         mentions.push({
           value: 125,
@@ -526,18 +688,15 @@ function extractAmountMentions(normalized: string): AmountMention[] {
 
       if (mod.type === 'exact') {
         const nextTok = tokens[i + 1] ?? '';
-        if (!TIME_OR_DIM_UNITS.has(nextTok)) {
-          // e.g. "dedh lakh"
-          if (nextTok === 'lakh') {
-            mentions.push({
-              value: Math.round(mod.val * 100000),
-              startTokenIdx: i,
-              endTokenIdx: i + 1,
-              isTimeOrDim: false,
-            });
-            i += 2;
-            continue;
-          }
+        if (!TIME_OR_DIM_UNITS.has(nextTok) && nextTok === 'lakh') {
+          mentions.push({
+            value: Math.round(mod.val * 100000),
+            startTokenIdx: i,
+            endTokenIdx: i + 1,
+            isTimeOrDim: false,
+          });
+          i += 2;
+          continue;
         }
       }
 
@@ -545,7 +704,7 @@ function extractAmountMentions(normalized: string): AmountMention[] {
       continue;
     }
 
-    // 4. Standard base token (digit, word, or English compound tens like "forty five") optionally followed by k / hazar / sau / lakh
+    // 4. Standard base token (digit, word, or English compound tens) optionally followed by k / hazar / sau / lakh
     const compoundBase = parseCompoundBaseAt(tokens, i);
     if (compoundBase !== null) {
       const baseNum = compoundBase.value;
@@ -563,7 +722,6 @@ function extractAmountMentions(normalized: string): AmountMention[] {
         endIdx += 1;
         hasScaleUnit = true;
 
-        // Check optional "[and] <N> sau" after hazar, e.g. "do hazar paanch sau" or "four thousand and five hundred" = 4500
         const optAndOffset = tokens[endIdx + 1] === 'and' ? 1 : 0;
         const subNum = parseBaseToken(tokens[endIdx + 1 + optAndOffset] ?? '');
         const subUnit = tokens[endIdx + 2 + optAndOffset] ?? '';
@@ -579,7 +737,6 @@ function extractAmountMentions(normalized: string): AmountMention[] {
         endIdx += 1;
         hasScaleUnit = true;
 
-        // Check optional "[and] <N>" after hundred, e.g. "two hundred and fifty" = 250
         const optAndOffset = tokens[endIdx + 1] === 'and' ? 1 : 0;
         const subCompound = parseCompoundBaseAt(tokens, endIdx + 1 + optAndOffset);
         if (subCompound && subCompound.value > 0 && subCompound.value < 100) {
@@ -597,17 +754,18 @@ function extractAmountMentions(normalized: string): AmountMention[] {
 
       const afterUnit = tokens[endIdx + 1] ?? '';
       const beforeTok = tokens[i - 1] ?? '';
+      const after2 = tokens[endIdx + 2] ?? '';
+      const isDateToken =
+        !hasScaleUnit &&
+        baseNum <= 99 &&
+        (isMonthOrTarikhToken(afterUnit) ||
+          (afterUnit === 'tarikh' && isMonthOrTarikhToken(after2)) ||
+          isMonthOrTarikhToken(beforeTok));
+
       const isTimeOrDim =
         !hasScaleUnit &&
         (TIME_OR_DIM_UNITS.has(afterUnit) ||
-          (baseNum <= 31 &&
-            /^(jan|january|feb|february|mar|march|apr|april|may|jun|june|jul|july|aug|august|sep|sept|september|oct|october|nov|november|dec|december|tarikh)$/i.test(
-              afterUnit
-            )) ||
-          (baseNum <= 31 &&
-            /^(jan|january|feb|february|mar|march|apr|april|may|jun|june|jul|july|aug|august|sep|sept|september|oct|october|nov|november|dec|december)$/i.test(
-              beforeTok
-            )) ||
+          isDateToken ||
           (baseNum < 100 && !/^\d+$/.test(tok) && beforeTok !== 'rs' && afterUnit !== 'rupaye'));
 
       mentions.push({
@@ -627,50 +785,246 @@ function extractAmountMentions(normalized: string): AmountMention[] {
   return mentions;
 }
 
-function getContextWindow(
+function getEffectiveRightSteps(tokens: string[], startIdx: number, targetIdx: number): number {
+  let steps = 0;
+  for (let k = startIdx; k <= targetIdx; k += 1) {
+    if (!FILLER_CONNECTORS.has(tokens[k])) steps += 1;
+  }
+  return Math.max(1, steps);
+}
+
+function getEffectiveLeftSteps(tokens: string[], targetIdx: number, endIdx: number): number {
+  let steps = 0;
+  for (let k = endIdx; k >= targetIdx; k -= 1) {
+    if (!FILLER_CONNECTORS.has(tokens[k])) steps += 1;
+  }
+  return Math.max(1, steps);
+}
+
+function hasStrongCueInTokens(toks: string[]): boolean {
+  for (let i = 0; i < toks.length; i += 1) {
+    const t = toks[i];
+    if (
+      ADVANCE_CUES.has(t) ||
+      STRONG_TOTAL_CUES.has(t) ||
+      EXTRA_SINGLE_CUES.has(t) ||
+      BALANCE_CUES.has(t)
+    ) {
+      return true;
+    }
+    const pair = i + 1 < toks.length ? `${t} ${toks[i + 1]}` : '';
+    if (
+      pair === 'aur kaam' ||
+      pair === 'alag se' ||
+      pair === 'aur add' ||
+      pair === 'aur jodo' ||
+      pair === 'paint karne'
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Computes owned left and right token slices for each mention so unpunctuated clauses
+ * like "5000 एडवांस 25000 का कुल काम" or "total 25000 advance 5000" bind each keyword
+ * strictly to its closest owner mention rather than leaking across numbers.
+ */
+function buildOwnedMentionWindows(
   tokens: string[],
-  mention: AmountMention,
-  prevMentionEnd: number,
-  nextMentionStart: number
-): { before: string; after: string; clause: string } {
-  let left = mention.startTokenIdx - 1;
-  while (left > prevMentionEnd && !isClauseSeparator(tokens[left])) {
-    left -= 1;
-  }
-  const beforeTokens = tokens.slice(left + 1, mention.startTokenIdx);
+  mentions: AmountMention[]
+): { leftTokens: string[]; rightTokens: string[]; allTokens: string[] }[] {
+  const leftSlices: string[][] = mentions.map(() => []);
+  const rightSlices: string[][] = mentions.map(() => []);
 
-  let right = mention.endTokenIdx + 1;
-  while (right < nextMentionStart && !isClauseSeparator(tokens[right])) {
-    right += 1;
-  }
-  const afterTokens = tokens.slice(mention.endTokenIdx + 1, right);
+  if (mentions.length === 0) return [];
 
-  return {
-    before: beforeTokens.join(' '),
-    after: afterTokens.join(' '),
-    clause: [...beforeTokens, ...afterTokens].join(' '),
+  // Outer edges (before first mention, after last mention)
+  {
+    const first = mentions[0];
+    let leftStart = first.startTokenIdx - 1;
+    while (leftStart >= 0 && !isClauseSeparator(tokens[leftStart])) {
+      leftStart -= 1;
+    }
+    leftSlices[0] = tokens.slice(leftStart + 1, first.startTokenIdx);
+  }
+
+  {
+    const last = mentions[mentions.length - 1];
+    let rightEnd = last.endTokenIdx + 1;
+    while (rightEnd < tokens.length && !isClauseSeparator(tokens[rightEnd])) {
+      rightEnd += 1;
+    }
+    rightSlices[mentions.length - 1] = tokens.slice(last.endTokenIdx + 1, rightEnd);
+  }
+
+  // Gaps between adjacent mentions m[i] and m[i+1]
+  for (let i = 0; i < mentions.length - 1; i += 1) {
+    const curr = mentions[i];
+    const next = mentions[i + 1];
+    const gapStart = curr.endTokenIdx + 1;
+    const gapEnd = next.startTokenIdx;
+
+    if (gapStart >= gapEnd) continue;
+
+    // If there is punctuation in the gap, split strictly on the first separator
+    let sepIdx = -1;
+    for (let k = gapStart; k < gapEnd; k += 1) {
+      if (isClauseSeparator(tokens[k])) {
+        sepIdx = k;
+        break;
+      }
+    }
+
+    if (sepIdx !== -1) {
+      rightSlices[i] = tokens.slice(gapStart, sepIdx);
+      let lastSepIdx = sepIdx;
+      for (let k = gapEnd - 1; k > sepIdx; k -= 1) {
+        if (isClauseSeparator(tokens[k])) {
+          lastSepIdx = k;
+          break;
+        }
+      }
+      leftSlices[i + 1] = tokens.slice(lastSepIdx + 1, gapEnd);
+      continue;
+    }
+
+    // No punctuation between curr and next: inspect next's own right side and curr's left side
+    let nextRightEnd = next.endTokenIdx + 1;
+    const hardRightLimit =
+      i + 2 < mentions.length ? mentions[i + 2].startTokenIdx : tokens.length;
+    while (nextRightEnd < hardRightLimit && !isClauseSeparator(tokens[nextRightEnd])) {
+      nextRightEnd += 1;
+    }
+    const nextRightPreview = tokens.slice(next.endTokenIdx + 1, nextRightEnd);
+    const currLeftHasRole = hasStrongCueInTokens(leftSlices[i]);
+    const nextRightHasRole = hasStrongCueInTokens(nextRightPreview);
+
+    for (let k = gapStart; k < gapEnd; k += 1) {
+      const tok = tokens[k];
+      if (FILLER_CONNECTORS.has(tok)) {
+        // Keep connector near its adjacent side
+        if (k - gapStart <= gapEnd - 1 - k) {
+          rightSlices[i].push(tok);
+        } else {
+          leftSlices[i + 1].push(tok);
+        }
+        continue;
+      }
+
+      const dCurr = getEffectiveRightSteps(tokens, gapStart, k);
+      const dNext = getEffectiveLeftSteps(tokens, k, gapEnd - 1);
+
+      if (currLeftHasRole && !nextRightHasRole) {
+        leftSlices[i + 1].push(tok);
+      } else if (dCurr <= 2 && (!currLeftHasRole || nextRightHasRole)) {
+        rightSlices[i].push(tok);
+      } else if (dCurr <= dNext) {
+        rightSlices[i].push(tok);
+      } else {
+        leftSlices[i + 1].push(tok);
+      }
+    }
+  }
+
+  return mentions.map((_, i) => ({
+    leftTokens: leftSlices[i],
+    rightTokens: rightSlices[i],
+    allTokens: [...leftSlices[i], ...rightSlices[i]],
+  }));
+}
+
+function classifyMentionWindow(
+  win: { leftTokens: string[]; rightTokens: string[]; allTokens: string[] }
+): { role: MentionRole; labelText: string } {
+  const joinedAll = win.allTokens.join(' ');
+  const isMaterialItem = KNOWN_MATERIAL_ITEM_PATTERN.test(joinedAll);
+
+  // Score each role by token presence and right-side (postpositional) specificity
+  const checkRole = (toks: string[]): {
+    hasAdvance: boolean;
+    hasStrongTotal: boolean;
+    hasWeakTotal: boolean;
+    hasExtra: boolean;
+    hasBalance: boolean;
+  } => {
+    const joined = toks.join(' ');
+    const hasAurAdvance = /\baur\s+(?:advance|kharchi|token|peshgi|bayana|mila|paid|diya)\b/i.test(joined);
+    const hasExtraPhrase =
+      /\b(aur\s+kaam|alag\s+se|aur\s+add|aur\s+jodo|aur\s+extra|paint\s+karne|karne\s+bola)\b/i.test(
+        joined
+      );
+    const hasAdvance = toks.some((t) => ADVANCE_CUES.has(t));
+    const hasStrongTotal = toks.some((t) => STRONG_TOTAL_CUES.has(t));
+    const hasWeakTotal = toks.some((t) => WEAK_TOTAL_CUES.has(t));
+    const hasExtraSingle = toks.some((t) => EXTRA_SINGLE_CUES.has(t));
+    const hasBalance = toks.some((t) => BALANCE_CUES.has(t));
+
+    return {
+      hasAdvance: hasAdvance || hasAurAdvance,
+      hasStrongTotal,
+      hasWeakTotal,
+      hasExtra: hasExtraPhrase || (hasExtraSingle && !hasAurAdvance),
+      hasBalance,
+    };
   };
+
+  const right = checkRole(win.rightTokens);
+  const overall = checkRole(win.allTokens);
+
+  // 1. Extra work addendum cue takes priority over generic cues when explicitly present
+  if (right.hasExtra || (overall.hasExtra && !right.hasAdvance && !right.hasStrongTotal)) {
+    return { role: 'extra', labelText: joinedAll };
+  }
+
+  // 2. Balance cue ("20000 baaki hai") must NEVER pollute advance or total
+  if (right.hasBalance || (overall.hasBalance && !overall.hasAdvance && !overall.hasStrongTotal)) {
+    return { role: 'balance', labelText: joinedAll };
+  }
+
+  // 3. Explicit material line item ("Asian Paints 3500, Putty 800")
+  if (isMaterialItem && !overall.hasAdvance && !overall.hasStrongTotal && !overall.hasExtra) {
+    return { role: 'material', labelText: joinedAll };
+  }
+
+  // 4. Advance cue beats weak "kaam" (e.g., "painting ka kaam 5000 advance")
+  if (right.hasAdvance && !right.hasStrongTotal) {
+    return { role: 'advance', labelText: joinedAll };
+  }
+  if (right.hasStrongTotal) {
+    return { role: 'total_strong', labelText: joinedAll };
+  }
+  if (overall.hasAdvance && !overall.hasStrongTotal) {
+    return { role: 'advance', labelText: joinedAll };
+  }
+  if (overall.hasStrongTotal) {
+    return { role: 'total_strong', labelText: joinedAll };
+  }
+  if (overall.hasWeakTotal) {
+    return { role: 'total_weak', labelText: joinedAll };
+  }
+
+  return { role: 'unclassified', labelText: joinedAll };
 }
 
-function hasAnyKeyword(text: string, keywords: string[]): boolean {
-  return keywords.some((kw) => new RegExp(`\\b${kw}\\b`, 'i').test(text));
-}
+function extractMaterialPayer(normalized: string): MaterialPayer {
+  const hasReimbursed = WORKER_REIMBURSED_PATTERNS.some((re) => re.test(normalized));
+  if (hasReimbursed) return 'worker_reimbursed';
 
-function extractMaterialPayer(normalized: string): 'client' | 'worker' | null {
   const clientMatch = CLIENT_MATERIAL_PATTERNS.some((re) => re.test(normalized));
   const workerMatch = WORKER_MATERIAL_PATTERNS.some((re) => re.test(normalized));
 
   if (clientMatch && !workerMatch) return 'client';
   if (workerMatch && !clientMatch) return 'worker';
   if (clientMatch && workerMatch) {
-    // Check explicit "without material" vs "with material"
     if (/\b(without\s+material|bina\s+material)\b/i.test(normalized)) return 'client';
     if (/\bwith\s+material\b/i.test(normalized)) return 'worker';
   }
   return null;
 }
 
-function extractDeadlineDate(normalized: string): string | null {
+function validateAndExtractDeadlineDate(normalized: string): DateExtractionResult {
   const weekdayMap: [RegExp, string][] = [
     [/\b(sunday|ravivar|itwar)\b/i, 'Sunday'],
     [/\b(monday|somvar)\b/i, 'Monday'],
@@ -682,52 +1036,49 @@ function extractDeadlineDate(normalized: string): string | null {
   ];
 
   for (const [re, label] of weekdayMap) {
-    if (re.test(normalized)) return label;
+    if (re.test(normalized)) return { date: label, warning: null, attemptedInvalid: false };
   }
 
-  if (/\b(parso|day\s+after\s+tomorrow)\b/i.test(normalized)) return 'Day After Tomorrow';
-  if (/\b(kal\s+tak|tomorrow|udya)\b/i.test(normalized)) return 'Tomorrow';
-  if (/\b(aaj\s+tak|aaj\s+shaam|today|tonight|this\s+evening)\b/i.test(normalized)) return 'Today';
-  if (/\b(agle\s+hafte|next\s+week)\b/i.test(normalized)) return 'Next Week';
-  if (/\b(is\s+hafte|this\s+week|this\s+weekend|weekend|end\s+of\s+(?:the\s+)?week)\b/i.test(normalized)) return 'This Week';
-  if (/\b(month\s+end|end\s+of\s+(?:the\s+)?month|mahine\s+ke\s+end)\b/i.test(normalized)) return 'Month End';
+  if (/\b(parso|day\s+after\s+tomorrow)\b/i.test(normalized)) {
+    return { date: 'Day After Tomorrow', warning: null, attemptedInvalid: false };
+  }
+  if (/\b(kal\s+tak|tomorrow|udya)\b/i.test(normalized)) {
+    return { date: 'Tomorrow', warning: null, attemptedInvalid: false };
+  }
+  if (/\b(aaj\s+tak|aaj\s+shaam|today|tonight|this\s+evening)\b/i.test(normalized)) {
+    return { date: 'Today', warning: null, attemptedInvalid: false };
+  }
+  if (/\b(agle\s+hafte|next\s+week)\b/i.test(normalized)) {
+    return { date: 'Next Week', warning: null, attemptedInvalid: false };
+  }
+  if (
+    /\b(is\s+hafte|this\s+week|this\s+weekend|weekend|end\s+of\s+(?:the\s+)?week)\b/i.test(
+      normalized
+    )
+  ) {
+    return { date: 'This Week', warning: null, attemptedInvalid: false };
+  }
+  if (/\b(month\s+end|end\s+of\s+(?:the\s+)?month|mahine\s+ke\s+end)\b/i.test(normalized)) {
+    return { date: 'Month End', warning: null, attemptedInvalid: false };
+  }
 
-  const monthMap: Record<string, string> = {
-    jan: 'Jan',
-    january: 'Jan',
-    feb: 'Feb',
-    february: 'Feb',
-    mar: 'Mar',
-    march: 'Mar',
-    apr: 'Apr',
-    april: 'Apr',
-    may: 'May',
-    jun: 'Jun',
-    june: 'Jun',
-    jul: 'Jul',
-    july: 'Jul',
-    aug: 'Aug',
-    august: 'Aug',
-    sep: 'Sep',
-    sept: 'Sep',
-    september: 'Sep',
-    oct: 'Oct',
-    october: 'Oct',
-    nov: 'Nov',
-    november: 'Nov',
-    dec: 'Dec',
-    december: 'Dec',
-  };
-
-  const monthRegexPart = Object.keys(monthMap).join('|');
+  const monthRegexPart = Object.keys(MONTH_MAP).join('|');
   const dayMonthMatch = normalized.match(
     new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:tarikh\\s+)?(${monthRegexPart})\\b`, 'i')
   );
   if (dayMonthMatch) {
     const day = Number(dayMonthMatch[1]);
-    const mon = monthMap[dayMonthMatch[2].toLowerCase()];
-    if (day >= 1 && day <= 31 && mon) {
-      return `${day} ${mon}`;
+    const mon = MONTH_MAP[dayMonthMatch[2].toLowerCase()];
+    if (mon) {
+      const maxDays = MAX_DAYS_IN_MONTH[mon] ?? 31;
+      if (day >= 1 && day <= maxDays) {
+        return { date: `${day} ${mon}`, warning: null, attemptedInvalid: false };
+      }
+      return {
+        date: null,
+        warning: `Invalid date "${day} ${mon}" (${mon} has at most ${maxDays} days). Please speak a valid due date.`,
+        attemptedInvalid: true,
+      };
     }
   }
 
@@ -735,10 +1086,18 @@ function extractDeadlineDate(normalized: string): string | null {
     new RegExp(`\\b(${monthRegexPart})\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b`, 'i')
   );
   if (monthDayMatch) {
-    const mon = monthMap[monthDayMatch[1].toLowerCase()];
+    const mon = MONTH_MAP[monthDayMatch[1].toLowerCase()];
     const day = Number(monthDayMatch[2]);
-    if (day >= 1 && day <= 31 && mon) {
-      return `${day} ${mon}`;
+    if (mon) {
+      const maxDays = MAX_DAYS_IN_MONTH[mon] ?? 31;
+      if (day >= 1 && day <= maxDays) {
+        return { date: `${day} ${mon}`, warning: null, attemptedInvalid: false };
+      }
+      return {
+        date: null,
+        warning: `Invalid date "${day} ${mon}" (${mon} has at most ${maxDays} days). Please speak a valid due date.`,
+        attemptedInvalid: true,
+      };
     }
   }
 
@@ -757,22 +1116,30 @@ function extractDeadlineDate(normalized: string): string | null {
               : day % 10 === 3
                 ? 'rd'
                 : 'th';
-      return `${day}${suffix}`;
+      return { date: `${day}${suffix}`, warning: null, attemptedInvalid: false };
     }
+    return {
+      date: null,
+      warning: `Invalid calendar day "${day}". Please speak a valid date (1–31).`,
+      attemptedInvalid: true,
+    };
   }
 
-  // Relative "<N> din mein/tak" or "in/within <N> days" (avoid matching "Teen din ka hall painting" duration phrase)
   const relMatch = normalized.match(
     /\b(?:(?:in|within)\s+)?(\d+|ek|one|do|don|two|teen|three|chaar|char|four|paanch|panch|five|chhe|six|saat|seven|aath|eight|das|ten)\s+(?:din\s+(?:mein|me|tak|khatam|deadline)|days?)\b/i
   );
   if (relMatch) {
     const n = parseBaseToken(relMatch[1].toLowerCase());
     if (n !== null && n > 0) {
-      return n === 1 ? 'Tomorrow' : `In ${n} days`;
+      return {
+        date: n === 1 ? 'Tomorrow' : `In ${n} days`,
+        warning: null,
+        attemptedInvalid: false,
+      };
     }
   }
 
-  return null;
+  return { date: null, warning: null, attemptedInvalid: false };
 }
 
 function titleCase(str: string): string {
@@ -781,6 +1148,143 @@ function titleCase(str: string): string {
     .filter(Boolean)
     .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
     .join(' ');
+}
+
+function isValidCustomerCandidate(name: string): boolean {
+  const clean = name.trim();
+  if (clean.length < 2 || clean.length > 40) return false;
+  if (/^\d+$/.test(clean)) return false;
+
+  const words = clean.split(/\s+/);
+  // First token (before any honorific like ji/sir) must be an actual name, not a stopword
+  const firstLower = words[0].toLowerCase().replace(/\./g, '');
+  if (NON_CUSTOMER_WORDS.has(firstLower)) return false;
+  if (words.every((w) => NON_CUSTOMER_WORDS.has(w.toLowerCase().replace(/\./g, '')))) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Extracts customer name from Romanized or Devanagari transcripts
+ * e.g. "Sharma ji ke ghar...", "Mrs. Deshmukh", "client Rahul", "शर्मा जी".
+ */
+export function extractCustomerName(rawText: string): string {
+  const input = rawText.trim();
+  if (!input) return '';
+
+  // 1. Honorific prefix: Mrs. Deshmukh, Mr. Sharma, Shri Patil
+  const prefixTitleMatch = input.match(
+    /\b(Mr\.?|Mrs\.?|Ms\.?|Dr\.?|Shri|Smt\.?)\s+([A-Za-z]{2,}(?:\s+[A-Za-z]{2,})?)/i
+  );
+  if (prefixTitleMatch) {
+    const rawWords = prefixTitleMatch[2].split(/\s+/);
+    if (!NON_CUSTOMER_WORDS.has(rawWords[0].toLowerCase())) {
+      const keptWords = [rawWords[0]];
+      if (rawWords[1] && !NON_CUSTOMER_WORDS.has(rawWords[1].toLowerCase())) {
+        keptWords.push(rawWords[1]);
+      }
+      return `${prefixTitleMatch[1]} ${titleCase(keptWords.join(' '))}`.trim();
+    }
+  }
+
+  // 2. Indian honorific suffix (Romanized): "Sharma ji", "Patil saheb", "Verma madam"
+  const romanSuffixMatch = input.match(
+    /\b([A-Za-z]{2,})\s+(ji|sahab|saheb|saab|sir|madam|mam|bhai|bhau|dada|kaka|tai|sheth|seth)\b/i
+  );
+  if (romanSuffixMatch) {
+    const first = romanSuffixMatch[1];
+    const honorific = romanSuffixMatch[2].toLowerCase();
+    const formatted =
+      honorific === 'sir' || honorific === 'madam' || honorific === 'mam'
+        ? `${titleCase(first)} ${titleCase(honorific)}`
+        : `${titleCase(first)} ${honorific}`;
+    if (!NON_CUSTOMER_WORDS.has(first.toLowerCase()) && isValidCustomerCandidate(formatted)) {
+      return formatted;
+    }
+  }
+
+  // 3. Devanagari honorific suffix: "शर्मा जी", "देशमुख साहेब", "पाटील काका"
+  const devaSuffixMatch = input.match(
+    /([\u0900-\u097F]{2,})\s+(जी|साहेब|साहब|सर|मॅडम|मैडम|भाऊ|भाई|काका|ताई|दादा|शेठ)/
+  );
+  if (devaSuffixMatch) {
+    const firstDeva = devaSuffixMatch[1];
+    const fullDeva = `${firstDeva} ${devaSuffixMatch[2]}`;
+    if (!NON_CUSTOMER_WORDS.has(firstDeva)) {
+      return fullDeva;
+    }
+  }
+
+  // 4. Explicit client/customer cue: "client Rahul", "customer Amit Patel", "owner Rajesh"
+  const explicitCueMatch = input.match(
+    /\b(?:client|customer|owner|party|naam|name)\s+(?:is\s+|hai\s+)?([A-Za-z]{2,}(?:\s+[A-Za-z]{2,})?)/i
+  );
+  if (explicitCueMatch) {
+    const rawWords = explicitCueMatch[1].split(/\s+/);
+    const nameTokens: string[] = [];
+    for (const w of rawWords) {
+      if (NON_CUSTOMER_WORDS.has(w.toLowerCase())) break;
+      nameTokens.push(w);
+    }
+    if (nameTokens.length > 0) {
+      return titleCase(nameTokens.join(' '));
+    }
+  }
+
+  // 5. Possessive home/shop site without honorific: "Rahul ke ghar", "Amit's flat"
+  const sitePossessiveMatch = input.match(
+    /\b([A-Za-z]{3,})\s*(?:'s|\s+(?:ke|ki|ka|cha|chi|che))\s+(?:ghar|dukaan|dukan|shop|flat|office|house|site|bungalow|villa|kothi)\b/i
+  );
+  if (sitePossessiveMatch) {
+    const word = sitePossessiveMatch[1];
+    if (!NON_CUSTOMER_WORDS.has(word.toLowerCase())) {
+      return titleCase(word);
+    }
+  }
+
+  return '';
+}
+
+function cleanMaterialItemName(clauseText: string): string {
+  const cleaned = clauseText
+    .replace(
+      /\b(material|materials|saman|saaman|samagri|total|kul|advance|kharchi|ka|ki|ke|ko|aur|and|rupaye|rupees|rs|inr|for|cost|price|worth|kaam|work|lagaya|liya)\b/gi,
+      ' '
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+  return titleCase(cleaned || 'Material');
+}
+
+function extractMaterialsFromMentions(
+  tokens: string[],
+  mentions: AmountMention[],
+  windows: { leftTokens: string[]; rightTokens: string[]; allTokens: string[] }[],
+  roles: { role: MentionRole; labelText: string }[]
+): MaterialItem[] {
+  const items: MaterialItem[] = [];
+  for (let i = 0; i < mentions.length; i += 1) {
+    if (roles[i].role === 'material') {
+      // Prefer tokens near the item (left of amount for "Asian Paints 3500", or right for "3500 Asian Paints")
+      const candidateToks =
+        windows[i].leftTokens.length > 0 &&
+        KNOWN_MATERIAL_ITEM_PATTERN.test(windows[i].leftTokens.join(' '))
+          ? windows[i].leftTokens
+          : windows[i].allTokens;
+      const qtyMatch = candidateToks.join(' ').match(/\b(\d+\s*(?:litre|liter|ltr|kg|bag|bags|pcs|box|roll|coil)s?)\b/i);
+      const name = cleanMaterialItemName(
+        candidateToks.join(' ').replace(/\b\d+\s*(?:litre|liter|ltr|kg|bag|bags|pcs|box|roll|coil)s?\b/gi, ' ')
+      );
+      items.push({
+        name,
+        cost_inr: mentions[i].value,
+        ...(qtyMatch ? { qty: qtyMatch[1] } : {}),
+      });
+    }
+  }
+  void tokens;
+  return items;
 }
 
 function extractJobType(normalized: string): string {
@@ -838,9 +1342,8 @@ function extractJobType(normalized: string): string {
   if (foundTrade) return `${foundTrade} Work`;
   if (foundLocation) return `${foundLocation} Work`;
 
-  // Fallback: take meaningful words from start
   const stopWords = new Set([
-    'ka', 'ki', 'ke', 'ko', 'se', 'mein', 'me', 'tak', 'aaj', 'kal', 'total',
+    'ka', 'ki', 'ke', 'ko', 'se', 'mein', 'me', 'tak', 'aaj', 'kal', 'total', 'kul',
     'rupaye', 'rs', 'advance', 'kharchi', 'mila', 'mile', 'din', 'kaam',
     'hazar', 'sau', 'client', 'worker', 'khatam', 'hai', 'tha', 'hogaya',
     'unka', 'unki', 'unke', 'mera', 'meri', 'mere', 'humara', 'apna',
@@ -848,57 +1351,82 @@ function extractJobType(normalized: string): string {
     'baje', 'tarikh', 'jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul',
     'aug', 'sep', 'oct', 'nov', 'dec', 'january', 'february', 'march',
     'april', 'june', 'july', 'august', 'september', 'october', 'november',
-    'december',
+    'december', 'unhone', 'isliye', 'karne', 'bola', 'karo', 'bhi', 'aur',
   ]);
   const words = normalized
     .replace(/[^a-z\s]/g, ' ')
     .split(/\s+/)
-    .filter((w) => w.length > 2 && !stopWords.has(w) && !(w in CARDINAL_WORDS) && !(w in FRACTION_MODIFIERS));
+    .filter(
+      (w) =>
+        w.length > 2 &&
+        !stopWords.has(w) &&
+        !(w in CARDINAL_WORDS) &&
+        !(w in FRACTION_MODIFIERS)
+    );
 
   if (words.length >= 2) return titleCase(`${words[0]} ${words[1]}`);
   if (words.length === 1) return titleCase(`${words[0]} Work`);
   return 'General Work';
 }
 
-function buildDiagnostics(
-  total: number,
-  advance: number,
-  materialPayer: 'client' | 'worker' | null,
-  deadlineDate: string | null
-): {
+function buildDiagnostics(params: {
+  baseTotal: number;
+  addendums: Addendum[];
+  materialsList: MaterialItem[];
+  materialPayer: MaterialPayer;
+  advancePaid: number;
+  deadlineDate: string | null;
+  extraWarnings?: string[];
+}): {
   missing_fields: string[];
   warnings: string[];
   confidence_score: number;
+  base_total_inr: number;
+  total_amount_inr: number;
   balance_due_inr: number;
 } {
-  const missing_fields: string[] = [];
-  const warnings: string[] = [];
+  const financials = computeJobTotals({
+    baseTotal: params.baseTotal,
+    addendums: params.addendums,
+    materialsList: params.materialsList,
+    materialPayer: params.materialPayer,
+    advancePaid: params.advancePaid,
+  });
 
-  if (!total || total <= 0) {
+  const missing_fields: string[] = [];
+  const warnings: string[] = [...(params.extraWarnings ?? [])];
+
+  if (!financials.total_amount_inr || financials.total_amount_inr <= 0) {
     missing_fields.push('total_amount_inr');
   }
-  if (materialPayer === null) {
+  if (params.materialPayer === null) {
     missing_fields.push('material_payer');
   }
-  if (!deadlineDate) {
+  if (!params.deadlineDate) {
     missing_fields.push('deadline_date');
   }
 
-  if (advance > total && total > 0) {
+  if (params.advancePaid > financials.total_amount_inr && financials.total_amount_inr > 0) {
     warnings.push(
-      `Advance (₹${advance.toLocaleString('en-IN')}) is higher than Total (₹${total.toLocaleString('en-IN')}). Tap Fix Number to correct.`
+      `Advance (₹${params.advancePaid.toLocaleString('en-IN')}) exceeds Total (₹${financials.total_amount_inr.toLocaleString('en-IN')}). Please confirm or tap Fix Number to update Total.`
     );
-  } else if (advance > 0 && total === 0) {
+  } else if (params.advancePaid > 0 && financials.total_amount_inr === 0) {
     warnings.push(
-      `Advance (₹${advance.toLocaleString('en-IN')}) recorded, but Total amount is missing.`
+      `Advance (₹${params.advancePaid.toLocaleString('en-IN')}) recorded, but Total amount is missing.`
     );
   }
 
   const penalty = missing_fields.length * 0.14 + warnings.length * 0.15;
   const confidence_score = Number(Math.max(0.35, Math.min(0.97, 0.96 - penalty)).toFixed(2));
-  const balance_due_inr = Math.max(0, total - advance);
 
-  return { missing_fields, warnings, confidence_score, balance_due_inr };
+  return {
+    missing_fields,
+    warnings,
+    confidence_score,
+    base_total_inr: financials.base_total_inr,
+    total_amount_inr: financials.total_amount_inr,
+    balance_due_inr: financials.balance_due_inr,
+  };
 }
 
 function createId(): string {
@@ -908,90 +1436,136 @@ function createId(): string {
   return `job-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function cleanAddendumLabel(rawLabel: string): string {
+  const afterSaath = rawLabel.includes('ke saath')
+    ? rawLabel.split(/ke\s+saath/i).slice(1).join(' ')
+    : rawLabel;
+
+  const replaced = (afterSaath.trim() || rawLabel)
+    .replace(/\b(bahar|outside)\b/gi, 'Outside')
+    .replace(/\b(darwaza|darwaja)\b/gi, 'Door')
+    .replace(/\bkarne\s+bola\b|\bbola\b/gi, ' ');
+
+  const cleaned = replaced
+    .replace(
+      /\b(extra|aur|kaam|alag|se|add|jodo|jod|badha|badhao|plus|additional|added|bhi|ka|ki|ke|ko|rupaye|rupees|rs|inr|kiya|hua|karna|karo|lagaya|banaya|ke\s+saath|unhone|inhone|isliye|aaj|mila|mile)\b/gi,
+      ' '
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleaned || /^work$/i.test(cleaned)) {
+    return 'Extra Work';
+  }
+  return titleCase(cleaned.split(/\s+/).slice(0, 4).join(' '));
+}
+
 /**
  * Parses messy Hinglish / Marathlish / English / Devanagari deal transcripts
- * into a structured JobRecord draft.
+ * into a structured JobRecord draft with strict closest-keyword number mapping.
  */
 export function parseDealTranscript(text: string, lang: AppLanguage): JobRecord {
   const normalized = normalizeText(text);
   const tokens = normalized.split(' ').filter(Boolean);
   const mentions = extractAmountMentions(normalized).filter((m) => !m.isTimeOrDim);
+  const nowIso = new Date().toISOString();
+  const profile = getWorkerProfile();
 
-  let totalAmount = 0;
+  const windows = buildOwnedMentionWindows(tokens, mentions);
+  const classifications = windows.map((w) => classifyMentionWindow(w));
+
+  let baseTotal = 0;
   let advancePaid = 0;
   const addendums: Addendum[] = [];
-  const nowIso = new Date().toISOString();
-
-  const unclassifiedAmounts: number[] = [];
+  const advances_log: AdvanceLogEntry[] = [];
+  const unclassifiedIndices: number[] = [];
 
   for (let idx = 0; idx < mentions.length; idx += 1) {
     const m = mentions[idx];
-    const prevEnd = idx > 0 ? mentions[idx - 1].endTokenIdx : -1;
-    const nextStart = idx + 1 < mentions.length ? mentions[idx + 1].startTokenIdx : tokens.length;
-    const ctx = getContextWindow(tokens, m, prevEnd, nextStart);
+    const cls = classifications[idx];
 
-    const isAdvance = hasAnyKeyword(ctx.clause, ADVANCE_KEYWORDS);
-    const isExtra = hasAnyKeyword(ctx.clause, EXTRA_KEYWORDS);
-    const isTotal = hasAnyKeyword(ctx.clause, EXPLICIT_TOTAL_KEYWORDS);
-
-    if (isExtra && !isTotal) {
-      const extraLabel = titleCase(
-        ctx.clause
-          .replace(/\b(extra|aur|kaam|work|alag|se|add|ka|ki|ke|rupaye|rupees|rs|inr|kiya|hua|karna|lagaya|banaya)\b/gi, ' ')
-          .trim() || 'Extra Work'
-      );
+    if (cls.role === 'extra') {
       addendums.push({
-        description: extraLabel === 'Extra Work' ? 'Extra Work' : extraLabel,
+        description: cleanAddendumLabel(cls.labelText),
         amount_inr: m.value,
         timestamp: nowIso,
       });
-    } else if (isAdvance && !isTotal) {
-      advancePaid += m.value;
-    } else if (isTotal) {
-      if (totalAmount === 0) {
-        totalAmount = m.value;
-      } else if (isAdvance) {
-        advancePaid += m.value;
-      } else {
-        unclassifiedAmounts.push(m.value);
+    } else if (cls.role === 'advance') {
+      // Strictly map advance without blindly adding unrelated numbers
+      if (advancePaid === 0) {
+        advancePaid = m.value;
+        advances_log.push({
+          amount_inr: m.value,
+          note: 'Initial Advance',
+          timestamp: nowIso,
+        });
       }
+    } else if (cls.role === 'total_strong') {
+      if (baseTotal === 0) {
+        baseTotal = m.value;
+      } else {
+        unclassifiedIndices.push(idx);
+      }
+    } else if (cls.role === 'total_weak') {
+      if (baseTotal === 0) {
+        baseTotal = m.value;
+      } else {
+        unclassifiedIndices.push(idx);
+      }
+    } else if (cls.role === 'balance' || cls.role === 'material') {
+      // Balance or individual material line items handled separately
     } else {
-      unclassifiedAmounts.push(m.value);
+      unclassifiedIndices.push(idx);
     }
   }
 
-  // Fallback assignment for unclassified amounts
-  if (totalAmount === 0 && unclassifiedAmounts.length > 0) {
-    totalAmount = unclassifiedAmounts.shift() ?? 0;
+  // Fallback assignment ONLY for genuinely unclassified numbers (never overwrite/sum unrelated cues)
+  if (baseTotal === 0 && unclassifiedIndices.length > 0) {
+    const firstIdx = unclassifiedIndices.shift()!;
+    baseTotal = mentions[firstIdx].value;
   }
-  if (advancePaid === 0 && unclassifiedAmounts.length > 0) {
-    advancePaid = unclassifiedAmounts.shift() ?? 0;
+  if (advancePaid === 0 && unclassifiedIndices.length > 0) {
+    const advIdx = unclassifiedIndices.shift()!;
+    const advVal = mentions[advIdx].value;
+    advancePaid = advVal;
+    advances_log.push({
+      amount_inr: advVal,
+      note: 'Initial Advance',
+      timestamp: nowIso,
+    });
   }
 
-  // Include extra addendums in total deal value
-  if (addendums.length > 0) {
-    const addendumSum = addendums.reduce((sum, a) => sum + a.amount_inr, 0);
-    totalAmount += addendumSum;
-  }
-
+  const materials_list = extractMaterialsFromMentions(tokens, mentions, windows, classifications);
   const material_payer = extractMaterialPayer(normalized);
-  const deadline_date = extractDeadlineDate(normalized);
+  const dateResult = validateAndExtractDeadlineDate(normalized);
+  const deadline_date = dateResult.date;
+  const customer_name = extractCustomerName(text);
   const job_type = extractJobType(normalized);
 
-  const diagnostics = buildDiagnostics(
-    totalAmount,
+  const extraWarnings = dateResult.warning ? [dateResult.warning] : [];
+
+  const diagnostics = buildDiagnostics({
+    baseTotal,
+    addendums,
+    materialsList: materials_list,
+    materialPayer: material_payer,
     advancePaid,
-    material_payer,
-    deadline_date
-  );
+    deadlineDate: deadline_date,
+    extraWarnings,
+  });
 
   return {
     id: createId(),
+    customer_name,
     job_type,
-    total_amount_inr: totalAmount,
+    base_total_inr: diagnostics.base_total_inr,
+    total_amount_inr: diagnostics.total_amount_inr,
     advance_paid_inr: advancePaid,
     balance_due_inr: diagnostics.balance_due_inr,
     addendums,
+    materials_list,
+    advances_log,
+    proof_photos: [],
     material_payer,
     deadline_date,
     language: lang,
@@ -1001,6 +1575,8 @@ export function parseDealTranscript(text: string, lang: AppLanguage): JobRecord 
     status: 'draft',
     sha256_hash: null,
     engine_used: 'local',
+    worker_name: profile.worker_name,
+    worker_upi: profile.worker_upi,
     created_at: nowIso,
     updated_at: nowIso,
   };
@@ -1016,17 +1592,21 @@ export function parseFollowUpAnswer(
   currentDeal: JobRecord
 ): JobRecord {
   const normalized = normalizeText(text);
-  let nextTotal = currentDeal.total_amount_inr;
+  const nowIso = new Date().toISOString();
+  let nextBaseTotal = getBaseTotalInr(currentDeal);
   let nextAdvance = currentDeal.advance_paid_inr;
+  let nextAdvancesLog = [...(currentDeal.advances_log ?? [])];
   let nextMaterial = currentDeal.material_payer;
   let nextDeadline = currentDeal.deadline_date;
+  let nextCustomer = currentDeal.customer_name ?? '';
+  let dateWarning: string | null = null;
 
   if (fieldName === 'material_payer') {
     const detected = extractMaterialPayer(normalized);
     if (detected) {
       nextMaterial = detected;
     } else if (
-      /\b(client|customer|owner|madam|sir|sahab|saheb|malik|maalik|seth|unka|unki|unke|unko|gharwale|party|samne|woh|wo)\b/i.test(
+      /\b(client|customer|owner|madam|sir|sahab|saheb|saab|malik|maalik|seth|unka|unki|unke|unko|gharwale|party|samne|woh|wo)\b/i.test(
         normalized
       )
     ) {
@@ -1040,24 +1620,47 @@ export function parseFollowUpAnswer(
     } else if (/\b(dega|denge|degi)\b/i.test(normalized)) {
       nextMaterial = 'client';
     }
+  } else if (fieldName === 'customer_name') {
+    const extracted = extractCustomerName(text);
+    const cleanedRaw = text
+      .replace(/\b(customer|client|name|naam|hai|is)\b/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    nextCustomer = extracted || (cleanedRaw ? titleCase(cleanedRaw) : '');
   } else if (fieldName === 'total_amount_inr') {
     const amounts = extractAmountMentions(normalized).filter((m) => !m.isTimeOrDim);
     if (amounts.length > 0) {
-      nextTotal = amounts[0].value;
+      const addSum = (currentDeal.addendums ?? []).reduce((s, a) => s + a.amount_inr, 0);
+      const matSum =
+        currentDeal.material_payer === 'worker_reimbursed'
+          ? (currentDeal.materials_list ?? []).reduce((s, m) => s + m.cost_inr, 0)
+          : 0;
+      nextBaseTotal = Math.max(0, amounts[0].value - addSum - matSum);
     }
   } else if (fieldName === 'advance_paid_inr') {
     if (/\b(zero|nahi|nai|nothing|kuch\s+nahi|nil)\b/i.test(normalized)) {
       nextAdvance = 0;
+      nextAdvancesLog = [];
     } else {
       const amounts = extractAmountMentions(normalized).filter((m) => !m.isTimeOrDim);
       if (amounts.length > 0) {
         nextAdvance = amounts[0].value;
+        nextAdvancesLog = [
+          {
+            amount_inr: nextAdvance,
+            note: 'Initial Advance',
+            timestamp: nowIso,
+          },
+        ];
       }
     }
   } else if (fieldName === 'deadline_date') {
-    const parsedDate = extractDeadlineDate(normalized);
-    if (parsedDate) {
-      nextDeadline = parsedDate;
+    const dateResult = validateAndExtractDeadlineDate(normalized);
+    if (dateResult.attemptedInvalid) {
+      nextDeadline = null;
+      dateWarning = dateResult.warning;
+    } else if (dateResult.date) {
+      nextDeadline = dateResult.date;
     } else {
       const relAny = normalized.match(
         /\b(\d+|ek|one|do|don|two|teen|three|chaar|char|four|paanch|panch|five|chhe|six|saat|seven|aath|eight|das|ten)\s+(?:din|days?)\b/i
@@ -1082,91 +1685,190 @@ export function parseFollowUpAnswer(
     }
   }
 
-  const diagnostics = buildDiagnostics(
-    nextTotal,
-    nextAdvance,
-    nextMaterial,
-    nextDeadline
-  );
+  const existingDateWarnings =
+    fieldName !== 'deadline_date' && nextDeadline === null
+      ? (currentDeal.warnings ?? []).filter((w) => /invalid/i.test(w))
+      : [];
+
+  const diagnostics = buildDiagnostics({
+    baseTotal: nextBaseTotal,
+    addendums: currentDeal.addendums ?? [],
+    materialsList: currentDeal.materials_list ?? [],
+    materialPayer: nextMaterial,
+    advancePaid: nextAdvance,
+    deadlineDate: nextDeadline,
+    extraWarnings: dateWarning ? [dateWarning] : existingDateWarnings,
+  });
 
   return {
     ...currentDeal,
-    total_amount_inr: nextTotal,
+    customer_name: nextCustomer,
+    base_total_inr: diagnostics.base_total_inr,
+    total_amount_inr: diagnostics.total_amount_inr,
     advance_paid_inr: nextAdvance,
+    advances_log: nextAdvancesLog,
     balance_due_inr: diagnostics.balance_due_inr,
     material_payer: nextMaterial,
     deadline_date: nextDeadline,
     confidence_score: diagnostics.confidence_score,
     missing_fields: diagnostics.missing_fields,
     warnings: diagnostics.warnings,
-    updated_at: new Date().toISOString(),
+    updated_at: nowIso,
   };
 }
 
 /**
- * Applies mid-job advances ("kharchi") and extra-work addendums to an existing JobRecord,
- * recalculating total_amount_inr, advance_paid_inr, and balance_due_inr.
+ * Checks whether a normalized mid-job clause represents EXTRA WORK / ADDENDUM.
+ * Checked strictly BEFORE advance/kharchi cues so extra jobs like
+ * "बाहर का दरवाजा भी पेंट करने बोला इसलिए 4000 और ऐड करो" never leak into advance_paid_inr.
  */
-export function applyMidJobUpdate(
+function isExtraWorkClause(clause: string, rawText: string): boolean {
+  if (/\baur\s+(?:advance|kharchi|token|peshgi|bayana|mila|paid|diya)\b/i.test(clause)) {
+    // Only count as extra if there is ALSO an explicit extra item after that, handled by separate mention window
+    return /\b(extra|addendum|balcony|switch)\b/i.test(clause);
+  }
+
+  const hasRomanExtra =
+    /\b(extra|add|aur\s+kaam|aur\s+add|aur\s+jodo|alag\s+se|bhi|darwaza|darwaja|door|balcony|switch|paint\s+karne|jodo|jod|badha|badhao|plus|additional|added|addendum|karne\s+bola)\b/i.test(
+      clause
+    );
+  if (hasRomanExtra) return true;
+
+  // Fallback raw Devanagari cue check in case of unspaced combinations
+  return /(अतिरिक्त|एक्स्ट्रा|और\s*(?:ऐड|एड|काम|जोड़)|ऐड|एड|जोड़ो|भी|अलग\s*से|दरवाजा|बालकनी|पेंट\s*करने)/.test(
+    rawText
+  ) && !/(एडवांस|खर्ची|मिला|मिळाले)/.test(rawText);
+}
+
+export function parseSingleMaterialText(text: string): {
+  name: string;
+  cost_inr: number;
+} | null {
+  const normalized = normalizeText(text);
+  const mentions = extractAmountMentions(normalized).filter((m) => !m.isTimeOrDim);
+  if (mentions.length === 0) return null;
+  const amount = mentions[mentions.length - 1].value;
+  if (amount <= 0) return null;
+  const cleanedName = text
+    .replace(/[₹]/g, ' ')
+    .replace(/\b(?:rs|inr|rupaye|rupees|cost|price|ka|ki|ke|only)\b/gi, ' ')
+    .replace(/\d+(?:,\d+)*(?:\.\d+)?k?/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return {
+    name: cleanedName ? titleCase(cleanedName) : 'Material Item',
+    cost_inr: Math.round(amount),
+  };
+}
+
+/**
+ * Parses mid-job spoken updates ("kharchi" advances AND/OR extra-work addendums),
+ * cleanly routing Extra Work -> `addendums` (increasing `total_amount_inr` & `balance_due_inr`)
+ * and Advance/Kharchi -> `advance_paid_inr` + `advances_log`.
+ * An optional `intentHint` lets explicit UI buttons ("+ Add Extra Work" vs "+ Log Kharchi")
+ * disambiguate bare phrases cleanly while preserving `'auto'` detection.
+ */
+export function parseJobUpdateTranscript(
   text: string,
-  currentJob: JobRecord
+  currentJob: JobRecord,
+  intentHint: 'auto' | 'extra' | 'kharchi' = 'auto'
 ): JobRecord {
   const normalized = normalizeText(text);
   const tokens = normalized.split(' ').filter(Boolean);
   const mentions = extractAmountMentions(normalized).filter((m) => !m.isTimeOrDim);
   const nowIso = new Date().toISOString();
 
+  const windows = buildOwnedMentionWindows(tokens, mentions);
+
   let addedAdvance = 0;
   const newAddendums: Addendum[] = [];
+  const newAdvanceEntries: AdvanceLogEntry[] = [];
   const unclassified: number[] = [];
 
   for (let idx = 0; idx < mentions.length; idx += 1) {
     const m = mentions[idx];
-    const prevEnd = idx > 0 ? mentions[idx - 1].endTokenIdx : -1;
-    const nextStart =
-      idx + 1 < mentions.length ? mentions[idx + 1].startTokenIdx : tokens.length;
-    const ctx = getContextWindow(tokens, m, prevEnd, nextStart);
+    const clause = windows[idx]?.allTokens.join(' ') ?? '';
+    const isExtra = isExtraWorkClause(clause, text);
+    const hasAdvCue = windows[idx]?.allTokens.some((t) => ADVANCE_CUES.has(t)) ?? false;
 
-    const isExtra = hasAnyKeyword(ctx.clause, EXTRA_KEYWORDS);
-    const isAdvance = hasAnyKeyword(ctx.clause, ADVANCE_KEYWORDS);
-
-    if (isExtra) {
-      const cleaned = titleCase(
-        ctx.clause
-          .replace(
-            /\b(extra|aur|kaam|alag|se|add|ka|ki|ke|rupaye|rupees|rs|inr|kiya|hua|karna|lagaya|banaya|aaj|mila|mile)\b/gi,
-            ' '
-          )
-          .trim() || 'Extra Work'
-      );
+    if (intentHint === 'extra' && !hasAdvCue) {
       newAddendums.push({
-        description: cleaned === 'Work' ? 'Extra Work' : cleaned,
+        description: cleanAddendumLabel(clause || normalized),
         amount_inr: m.value,
         timestamp: nowIso,
       });
-    } else if (isAdvance) {
+    } else if (intentHint === 'kharchi' && !isExtra) {
       addedAdvance += m.value;
+      const isKharchi = /\bkharchi\b/i.test(clause) || /खर्ची/.test(text);
+      newAdvanceEntries.push({
+        amount_inr: m.value,
+        note: isKharchi ? 'Mid-job Kharchi' : 'Advance Payment',
+        timestamp: nowIso,
+      });
+    } else if (isExtra) {
+      newAddendums.push({
+        description: cleanAddendumLabel(clause),
+        amount_inr: m.value,
+        timestamp: nowIso,
+      });
+    } else if (hasAdvCue) {
+      addedAdvance += m.value;
+      const isKharchi = /\bkharchi\b/i.test(clause) || /खर्ची/.test(text);
+      newAdvanceEntries.push({
+        amount_inr: m.value,
+        note: isKharchi ? 'Mid-job Kharchi' : 'Advance Payment',
+        timestamp: nowIso,
+      });
     } else {
-      unclassified.push(m.value);
+      // Check if clause names a work item/location rather than bare number
+      if (
+        /\b(painting|paint|wiring|plumbing|carpentry|tiles|welding|door|darwaza|wall|hall|kitchen|bathroom|balcony|kaam|work|material|saman)\b/i.test(
+          clause
+        )
+      ) {
+        newAddendums.push({
+          description: cleanAddendumLabel(clause),
+          amount_inr: m.value,
+          timestamp: nowIso,
+        });
+      } else {
+        unclassified.push(m.value);
+      }
     }
   }
 
-  // If user only spoke an amount (e.g., "500") in Add Advance flow, treat it as advance
+  // If user only typed/spoke a bare amount (e.g. "500") with zero extra-work cues, record based on hint
   if (addedAdvance === 0 && newAddendums.length === 0 && unclassified.length > 0) {
-    addedAdvance = unclassified.reduce((sum, v) => sum + v, 0);
+    const bareAmount = unclassified[0];
+    if (intentHint === 'extra') {
+      newAddendums.push({
+        description: 'Extra Work',
+        amount_inr: bareAmount,
+        timestamp: nowIso,
+      });
+    } else {
+      addedAdvance = bareAmount;
+      newAdvanceEntries.push({
+        amount_inr: bareAmount,
+        note: intentHint === 'kharchi' ? 'Mid-job Kharchi' : 'Advance Payment',
+        timestamp: nowIso,
+      });
+    }
   }
 
-  const addedExtraTotal = newAddendums.reduce((sum, a) => sum + a.amount_inr, 0);
-  const nextTotal = currentJob.total_amount_inr + addedExtraTotal;
+  const baseTotal = getBaseTotalInr(currentJob);
+  const nextAddendums = [...(currentJob.addendums ?? []), ...newAddendums];
   const nextAdvance = currentJob.advance_paid_inr + addedAdvance;
-  const nextAddendums = [...currentJob.addendums, ...newAddendums];
+  const nextAdvancesLog = [...(currentJob.advances_log ?? []), ...newAdvanceEntries];
 
-  const diagnostics = buildDiagnostics(
-    nextTotal,
-    nextAdvance,
-    currentJob.material_payer,
-    currentJob.deadline_date
-  );
+  const diagnostics = buildDiagnostics({
+    baseTotal,
+    addendums: nextAddendums,
+    materialsList: currentJob.materials_list ?? [],
+    materialPayer: currentJob.material_payer,
+    advancePaid: nextAdvance,
+    deadlineDate: currentJob.deadline_date,
+  });
 
   const nextStatus =
     currentJob.status === 'settled' && diagnostics.balance_due_inr > 0
@@ -1175,8 +1877,10 @@ export function applyMidJobUpdate(
 
   return {
     ...currentJob,
-    total_amount_inr: nextTotal,
+    base_total_inr: diagnostics.base_total_inr,
+    total_amount_inr: diagnostics.total_amount_inr,
     advance_paid_inr: nextAdvance,
+    advances_log: nextAdvancesLog,
     balance_due_inr: diagnostics.balance_due_inr,
     addendums: nextAddendums,
     confidence_score: diagnostics.confidence_score,
@@ -1186,3 +1890,6 @@ export function applyMidJobUpdate(
     updated_at: nowIso,
   };
 }
+
+// Backward-compatible alias
+export const applyMidJobUpdate = parseJobUpdateTranscript;

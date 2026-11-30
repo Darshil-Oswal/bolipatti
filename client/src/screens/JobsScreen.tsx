@@ -1,5 +1,12 @@
 import { ChevronRight, HardDrive, Mic, ReceiptText, ShieldCheck } from 'lucide-react';
-import type { AppLanguage, JobRecord } from '../types/job';
+import type {
+  AppLanguage,
+  EngineMode,
+  JobRecord,
+  MaterialItem,
+  MaterialPayer,
+  ProofPhoto,
+} from '../types/job';
 import { formatShortHash } from '../engine/crypto';
 import { ReceiptCard, type ReceiptTab } from '../components/ReceiptCard';
 
@@ -8,11 +15,28 @@ interface JobsScreenProps {
   selectedJobId: string | null;
   receiptInitialTab: ReceiptTab;
   language: AppLanguage;
+  engineMode?: EngineMode | null;
   isOffline?: boolean;
   onSelectJob: (jobId: string | null) => void;
   onToggleConfirm: (jobId: string) => void;
   onMarkSettled: (jobId: string) => void;
-  onMidJobUpdate: (jobId: string, updateText: string) => void;
+  onMidJobUpdate: (
+    jobId: string,
+    updateText: string,
+    intentHint?: 'auto' | 'extra' | 'kharchi'
+  ) => void;
+  onUpdateCustomer: (jobId: string, customerName: string) => void;
+  onUpdateWorker: (jobId: string, workerName: string, workerUpi: string) => void;
+  onAddMaterial: (jobId: string, item: MaterialItem, payerOverride?: MaterialPayer) => void;
+  onRemoveMaterial: (jobId: string, index: number) => void;
+  onChangeMaterialPayer: (jobId: string, payer: MaterialPayer) => void;
+  onAddProofPhoto: (jobId: string, photo: ProofPhoto) => void;
+  onUpdateProofPhoto: (
+    jobId: string,
+    photoId: string,
+    updates: Partial<Pick<ProofPhoto, 'caption' | 'tag'>>
+  ) => void;
+  onRemoveProofPhoto: (jobId: string, photoId: string) => void;
   onMarkSent: (jobId: string) => void;
   onGoToSpeak: () => void;
   onSeedDemoJob: () => void;
@@ -23,11 +47,20 @@ export function JobsScreen({
   selectedJobId,
   receiptInitialTab,
   language,
+  engineMode = null,
   isOffline = false,
   onSelectJob,
   onToggleConfirm,
   onMarkSettled,
   onMidJobUpdate,
+  onUpdateCustomer,
+  onUpdateWorker,
+  onAddMaterial,
+  onRemoveMaterial,
+  onChangeMaterialPayer,
+  onAddProofPhoto,
+  onUpdateProofPhoto,
+  onRemoveProofPhoto,
   onMarkSent,
   onGoToSpeak,
   onSeedDemoJob,
@@ -39,11 +72,20 @@ export function JobsScreen({
       <ReceiptCard
         job={selectedJob}
         language={language}
+        engineMode={engineMode}
         initialTab={receiptInitialTab}
         onBack={() => onSelectJob(null)}
         onToggleConfirm={onToggleConfirm}
         onMarkSettled={onMarkSettled}
         onMidJobUpdate={onMidJobUpdate}
+        onUpdateCustomer={onUpdateCustomer}
+        onUpdateWorker={onUpdateWorker}
+        onAddMaterial={onAddMaterial}
+        onRemoveMaterial={onRemoveMaterial}
+        onChangeMaterialPayer={onChangeMaterialPayer}
+        onAddProofPhoto={onAddProofPhoto}
+        onUpdateProofPhoto={onUpdateProofPhoto}
+        onRemoveProofPhoto={onRemoveProofPhoto}
         onMarkSent={onMarkSent}
       />
     );
@@ -131,6 +173,11 @@ export function JobsScreen({
 
                 <p className="mt-1.5 truncate text-base font-bold text-bp-navy">
                   {job.job_type}
+                  {job.customer_name && (
+                    <span className="ml-1.5 text-xs font-medium text-bp-slate">
+                      • {job.customer_name}
+                    </span>
+                  )}
                 </p>
                 <p className="mt-0.5 text-xs font-medium text-bp-slate">
                   Total ₹{job.total_amount_inr.toLocaleString('en-IN')} • Balance{' '}

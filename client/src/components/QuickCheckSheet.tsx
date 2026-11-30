@@ -9,13 +9,26 @@ import {
   HardHat,
   Lock,
   MessageCircle,
+  PackagePlus,
   Pencil,
+  Plus,
+  Receipt,
+  User,
   Volume2,
   X,
 } from 'lucide-react';
-import type { AppLanguage, JobRecord } from '../types/job';
+import {
+  computeJobTotals,
+  getBaseTotalInr,
+  sumMaterials,
+  type AppLanguage,
+  type EngineMode,
+  type JobRecord,
+  type MaterialItem,
+} from '../types/job';
 import { parseFollowUpAnswer, type FollowUpField } from '../engine/localParser';
 import {
+  formatSpeechErrorMessage,
   playConfirmChime,
   speakText,
   startSpeechRecognition,
@@ -27,6 +40,7 @@ import { MicOrb } from './MicOrb';
 interface QuickCheckSheetProps {
   deal: JobRecord;
   language: AppLanguage;
+  engineMode?: EngineMode | null;
   onUpdateDeal: (updated: JobRecord) => void;
   onLockAndSend: (finalDeal: JobRecord) => void;
   onClose: () => void;
@@ -43,11 +57,14 @@ function getActiveFollowUp(
   language: AppLanguage,
   forcedField: FollowUpField | null
 ): FollowUpPrompt {
+  const hasInvalidDateWarning = deal.warnings.some((w) => /invalid date|calendar/i.test(w));
   const targetField: FollowUpField | null =
     forcedField ??
-    (deal.warnings.length > 0 && deal.advance_paid_inr > deal.total_amount_inr
-      ? 'total_amount_inr'
-      : (deal.missing_fields[0] as FollowUpField | undefined) ?? null);
+    (hasInvalidDateWarning
+      ? 'deadline_date'
+      : deal.warnings.length > 0 && deal.advance_paid_inr > deal.total_amount_inr
+        ? 'total_amount_inr'
+        : (deal.missing_fields[0] as FollowUpField | undefined) ?? null);
 
   if (!targetField) {
     return {
@@ -59,6 +76,19 @@ function getActiveFollowUp(
             ? 'All deal details verified!'
             : 'Sab details pakki hain! Lock karein?',
       hint: '(Ready to lock SHA-256 receipt & send on WhatsApp)',
+    };
+  }
+
+  if (targetField === 'customer_name') {
+    return {
+      field: 'customer_name',
+      spoken:
+        language === 'mr-IN'
+          ? 'ग्राहकाचे नाव काय आहे?'
+          : language === 'en-IN'
+            ? 'What is the customer name?'
+            : 'Customer ka naam kya hai?',
+      hint: '(e.g. Sharma ji, Mrs. Deshmukh)',
     };
   }
 
@@ -126,21 +156,31 @@ function getActiveFollowUp(
         : language === 'en-IN'
           ? 'When is the job due?'
           : 'Kaam kab tak khatam hoga?',
-    hint: '(When should the job be finished?)',
+    hint: hasInvalidDateWarning
+      ? '(Please pick or speak a valid calendar date)'
+      : '(When should the job be finished?)',
   };
 }
 
 export function QuickCheckSheet({
   deal,
   language,
+  engineMode = null,
   onUpdateDeal,
   onLockAndSend,
   onClose,
 }: QuickCheckSheetProps) {
   const [forcedField, setForcedField] = useState<FollowUpField | null>(null);
   const [showNumberEditor, setShowNumberEditor] = useState(false);
+  const [showCustomerEditor, setShowCustomerEditor] = useState(false);
+  const [showMaterialEditor, setShowMaterialEditor] = useState(false);
+
+  const [customerDraft, setCustomerDraft] = useState(deal.customer_name || '');
   const [totalDraft, setTotalDraft] = useState(String(deal.total_amount_inr || ''));
   const [advanceDraft, setAdvanceDraft] = useState(String(deal.advance_paid_inr || ''));
+  const [matNameDraft, setMatNameDraft] = useState('');
+  const [matCostDraft, setMatCostDraft] = useState('');
+
   const [isListening, setIsListening] = useState(false);
   const [voiceFeedback, setVoiceFeedback] = useState<string | null>(null);
   const [flashedFields, setFlashedFields] = useState<
@@ -156,9 +196,10 @@ export function QuickCheckSheet({
   targetFieldRef.current = prompt.field ?? 'material_payer';
 
   useEffect(() => {
+    setCustomerDraft(deal.customer_name || '');
     setTotalDraft(String(deal.total_amount_inr || ''));
     setAdvanceDraft(String(deal.advance_paid_inr || ''));
-  }, [deal.total_amount_inr, deal.advance_paid_inr]);
+  }, [deal.customer_name, deal.total_amount_inr, deal.advance_paid_inr]);
 
   // Speak the active follow-up question aloud once when it changes
   useEffect(() => {
@@ -200,17 +241,23 @@ export function QuickCheckSheet({
   const handleToggleMiniMic = () => {
     if (isListening) {
       controllerRef.current?.stop();
-      setIsListening(false);
+      setVoiceFeedback('Finishing transcript...');
       return;
     }
 
     stopSpeaking();
     setVoiceFeedback(null);
+    const allowCloudAudio = engineMode === 'hybrid_ai';
 
     const ctrl = startSpeechRecognition({
       lang: language,
-      continuous: false,
-      onStart: () => setIsListening(true),
+      continuous: true,
+      silenceTimeoutMs: 2500,
+      allowCloudAudioFallback: allowCloudAudio,
+      onStart: () => {
+        setIsListening(true);
+        setVoiceFeedback('Listening... speak your answer');
+      },
       onInterim: (text) => setVoiceFeedback(`Heard: “${text}”`),
       onFinal: (text) => {
         setIsListening(false);
@@ -219,12 +266,15 @@ export function QuickCheckSheet({
 
         const resolved =
           (target === 'material_payer' && updated.material_payer !== null) ||
+          (target === 'customer_name' && Boolean(updated.customer_name)) ||
           (target === 'total_amount_inr' &&
             updated.total_amount_inr !== deal.total_amount_inr &&
             updated.total_amount_inr > 0) ||
           (target === 'advance_paid_inr' &&
             updated.advance_paid_inr !== deal.advance_paid_inr) ||
-          (target === 'deadline_date' && updated.deadline_date !== null);
+          (target === 'deadline_date' &&
+            updated.deadline_date !== null &&
+            updated.warnings.length === 0);
 
         if (resolved) {
           playConfirmChime();
@@ -233,20 +283,25 @@ export function QuickCheckSheet({
           setVoiceFeedback(`Heard: “${text}” ✓`);
           onUpdateDeal(updated);
         } else {
+          if (updated.warnings.length > deal.warnings.length) {
+            onUpdateDeal(updated);
+          }
           setVoiceFeedback(
-            `Heard “${text}” — say “Sir denge” / “Main dunga” or tap a chip.`
+            target === 'deadline_date' && updated.warnings.length > 0
+              ? updated.warnings[0]
+              : `Heard “${text}” — say “Sir denge” / “Main dunga” or tap a chip.`
           );
         }
       },
       onError: (err) => {
         setIsListening(false);
-        if (err === 'unsupported') {
-          setVoiceFeedback('Mic unsupported here — tap a chip or Fix Number.');
+        setVoiceFeedback(formatSpeechErrorMessage(err, allowCloudAudio));
+        if (err === 'unsupported' || err === 'not-allowed' || err === 'network') {
           if (prompt.field === 'total_amount_inr' || prompt.field === 'advance_paid_inr') {
             setShowNumberEditor(true);
+          } else if (prompt.field === 'customer_name') {
+            setShowCustomerEditor(true);
           }
-        } else {
-          setVoiceFeedback('Could not catch that — try a quick tap or Fix Number.');
         }
       },
       onEnd: () => setIsListening(false),
@@ -277,10 +332,76 @@ export function QuickCheckSheet({
     onUpdateDeal(updated);
   };
 
+  const handleSaveCustomerName = () => {
+    const trimmed = customerDraft.trim();
+    playConfirmChime();
+    triggerFieldFlash(['customer_name']);
+    setShowCustomerEditor(false);
+    setForcedField(null);
+    onUpdateDeal({
+      ...deal,
+      customer_name: trimmed,
+      updated_at: new Date().toISOString(),
+    });
+  };
+
+  const handleAddMaterialItem = () => {
+    const name = matNameDraft.trim();
+    const cost = Math.max(0, Math.round(Number(matCostDraft.replace(/[^\d.]/g, '')) || 0));
+    if (!name || cost <= 0) return;
+
+    const nextMaterials: MaterialItem[] = [...(deal.materials_list ?? []), { name, cost_inr: cost }];
+    const baseTotal = getBaseTotalInr(deal);
+    const financials = computeJobTotals({
+      baseTotal,
+      addendums: deal.addendums ?? [],
+      materialsList: nextMaterials,
+      materialPayer: deal.material_payer,
+      advancePaid: deal.advance_paid_inr,
+    });
+
+    playConfirmChime();
+    setMatNameDraft('');
+    setMatCostDraft('');
+    setShowMaterialEditor(false);
+    onUpdateDeal({
+      ...deal,
+      base_total_inr: financials.base_total_inr,
+      total_amount_inr: financials.total_amount_inr,
+      balance_due_inr: financials.balance_due_inr,
+      materials_list: nextMaterials,
+      updated_at: new Date().toISOString(),
+    });
+  };
+
+  const handleSetReimbursedMaterials = () => {
+    const baseTotal = getBaseTotalInr(deal);
+    const financials = computeJobTotals({
+      baseTotal,
+      addendums: deal.addendums ?? [],
+      materialsList: deal.materials_list ?? [],
+      materialPayer: 'worker_reimbursed',
+      advancePaid: deal.advance_paid_inr,
+    });
+    playConfirmChime();
+    triggerFieldFlash(['material_payer']);
+    setForcedField(null);
+    onUpdateDeal({
+      ...deal,
+      material_payer: 'worker_reimbursed',
+      missing_fields: deal.missing_fields.filter((f) => f !== 'material_payer'),
+      base_total_inr: financials.base_total_inr,
+      total_amount_inr: financials.total_amount_inr,
+      balance_due_inr: financials.balance_due_inr,
+      updated_at: new Date().toISOString(),
+    });
+  };
+
   const isMissingTotal = deal.missing_fields.includes('total_amount_inr');
   const isMissingMaterial = deal.missing_fields.includes('material_payer');
   const isMissingDeadline = deal.missing_fields.includes('deadline_date');
-  const hasAdvanceWarning = deal.warnings.length > 0;
+  const hasAdvanceWarning = deal.advance_paid_inr > deal.total_amount_inr && deal.total_amount_inr > 0;
+  const materialsTotal = sumMaterials(deal.materials_list);
 
   return (
     <motion.div
@@ -299,9 +420,9 @@ export function QuickCheckSheet({
         className="flex h-full w-full max-w-[430px] flex-col justify-end"
       >
         {/* Floating Summary Card above the Quick Check sheet */}
-        <div className="mx-4 mb-3 overflow-hidden rounded-2xl border border-bp-border bg-white shadow-xl">
-          <div className="flex items-center justify-between border-b border-bp-border/80 px-4 py-3">
-            <h2 className="text-[17px] font-bold tracking-tight text-bp-navy">
+        <div className="mx-4 mb-2.5 max-h-[44vh] overflow-y-auto rounded-2xl border border-bp-border bg-white shadow-xl">
+          <div className="flex items-center justify-between border-b border-bp-border/80 px-4 py-2.5">
+            <h2 className="text-[16px] font-bold tracking-tight text-bp-navy">
               {deal.job_type} —{' '}
               {deal.total_amount_inr > 0
                 ? `₹${deal.total_amount_inr.toLocaleString('en-IN')}`
@@ -318,6 +439,36 @@ export function QuickCheckSheet({
           </div>
 
           <div className="divide-y divide-bp-border/60 text-sm">
+            {/* Customer Name Optional Chip Row */}
+            <motion.button
+              type="button"
+              onClick={() => {
+                setForcedField('customer_name');
+                setShowCustomerEditor((v) => !v);
+              }}
+              animate={
+                flashedFields.customer_name
+                  ? { backgroundColor: ['#FEF3C7', '#A7F3D0', '#FFFFFF'] }
+                  : { backgroundColor: '#FFFFFF' }
+              }
+              transition={{ duration: 0.9, ease: 'easeOut' }}
+              className="flex w-full items-center justify-between px-4 py-2 text-left hover:bg-bp-cream/60"
+            >
+              <span className="inline-flex items-center gap-1.5 text-bp-slate">
+                <User className="h-3.5 w-3.5" />
+                <span>Customer:</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5 font-semibold text-bp-navy">
+                {deal.customer_name ? (
+                  deal.customer_name
+                ) : (
+                  <span className="rounded-full border border-dashed border-bp-border px-2 py-0.5 text-[11px] font-medium text-bp-slate">
+                    + Add Customer
+                  </span>
+                )}
+              </span>
+            </motion.button>
+
             {/* Total Deal Row */}
             <motion.button
               type="button"
@@ -331,7 +482,7 @@ export function QuickCheckSheet({
                   : { backgroundColor: isMissingTotal ? '#FEF3C7' : '#FFFFFF' }
               }
               transition={{ duration: 0.9, ease: 'easeOut' }}
-              className={`flex w-full items-center justify-between px-4 py-2.5 text-left ${
+              className={`flex w-full items-center justify-between px-4 py-2 text-left ${
                 isMissingTotal ? 'font-semibold text-bp-amberText' : 'hover:bg-bp-cream/60'
               }`}
             >
@@ -356,7 +507,7 @@ export function QuickCheckSheet({
                   : { backgroundColor: isMissingMaterial ? '#FEF3C7' : '#FFFFFF' }
               }
               transition={{ duration: 0.9, ease: 'easeOut' }}
-              className={`flex w-full items-center justify-between px-4 py-2.5 text-left ${
+              className={`flex w-full items-center justify-between px-4 py-2 text-left ${
                 isMissingMaterial
                   ? 'font-semibold text-bp-amberText'
                   : 'hover:bg-bp-cream/60'
@@ -377,10 +528,29 @@ export function QuickCheckSheet({
                 {deal.material_payer === 'client'
                   ? 'Client Pays'
                   : deal.material_payer === 'worker'
-                    ? 'Worker Pays'
-                    : 'Missing'}
+                    ? 'Worker (Included)'
+                    : deal.material_payer === 'worker_reimbursed'
+                      ? `Billed Extra (+₹${materialsTotal.toLocaleString('en-IN')})`
+                      : 'Missing'}
               </span>
             </motion.button>
+
+            {/* Optional Materials Line-Items Strip */}
+            <div className="flex items-center justify-between bg-bp-cream/35 px-4 py-1.5 text-xs">
+              <span className="text-bp-slate">
+                {(deal.materials_list?.length ?? 0) > 0
+                  ? `${deal.materials_list.length} items (₹${materialsTotal.toLocaleString('en-IN')})`
+                  : 'Material items (optional)'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowMaterialEditor((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-0.5 text-[11px] font-semibold text-bp-navy shadow-sm hover:bg-bp-mint/50"
+              >
+                <PackagePlus className="h-3 w-3 text-bp-emerald" />
+                <span>{showMaterialEditor ? 'Close' : '+ Material'}</span>
+              </button>
+            </div>
 
             {/* Advance Row */}
             <motion.button
@@ -395,7 +565,7 @@ export function QuickCheckSheet({
                   : { backgroundColor: hasAdvanceWarning ? '#FEF3C7' : '#FFFFFF' }
               }
               transition={{ duration: 0.9, ease: 'easeOut' }}
-              className={`flex w-full items-center justify-between px-4 py-2.5 text-left ${
+              className={`flex w-full items-center justify-between px-4 py-2 text-left ${
                 hasAdvanceWarning
                   ? 'font-semibold text-bp-amberText'
                   : 'hover:bg-bp-cream/60'
@@ -420,7 +590,7 @@ export function QuickCheckSheet({
                   : { backgroundColor: isMissingDeadline ? '#FEF3C7' : '#FFFFFF' }
               }
               transition={{ duration: 0.9, ease: 'easeOut' }}
-              className={`flex w-full items-center justify-between px-4 py-2.5 text-left ${
+              className={`flex w-full items-center justify-between px-4 py-2 text-left ${
                 isMissingDeadline
                   ? 'font-semibold text-bp-amberText'
                   : 'hover:bg-bp-cream/60'
@@ -446,7 +616,7 @@ export function QuickCheckSheet({
 
         {/* Bottom Quick Check Sheet */}
         <div className="rounded-t-[28px] bg-white px-5 pb-5 pt-3 shadow-2xl">
-          <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-bp-border" />
+          <div className="mx-auto mb-2.5 h-1 w-10 rounded-full bg-bp-border" />
 
           <div className="flex items-center justify-center gap-2">
             <h3 className="text-[18px] font-bold text-bp-navy">Quick Check</h3>
@@ -460,8 +630,79 @@ export function QuickCheckSheet({
             </button>
           </div>
 
+          {/* Inline Optional Editors */}
+          <AnimatePresence>
+            {showCustomerEditor && (
+              <motion.div
+                initial={{ opacity: 0, height: 0 }}
+                animate={{ opacity: 1, height: 'auto' }}
+                exit={{ opacity: 0, height: 0 }}
+                className="mt-2.5 overflow-hidden rounded-2xl border border-bp-border bg-bp-cream/60 p-3"
+              >
+                <label className="block text-left text-[11px] font-semibold text-bp-slate">
+                  Customer Name (Optional)
+                  <div className="mt-1 flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={customerDraft}
+                      onChange={(e) => setCustomerDraft(e.target.value)}
+                      placeholder="e.g. Sharma ji, Mrs. Deshmukh"
+                      className="min-w-0 flex-1 rounded-xl border border-bp-border bg-white px-2.5 py-1.5 text-sm font-semibold text-bp-navy focus:border-bp-emerald focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleSaveCustomerName}
+                      className="inline-flex items-center gap-1 rounded-full bg-bp-navy px-3 py-1.5 text-xs font-semibold text-white"
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                      <span>Save</span>
+                    </button>
+                  </div>
+                </label>
+              </motion.div>
+            )}
+
+            {showMaterialEditor && (
+              <motion.div
+                initial={{ opacity: 0, height: 0 }}
+                animate={{ opacity: 1, height: 'auto' }}
+                exit={{ opacity: 0, height: 0 }}
+                className="mt-2.5 overflow-hidden rounded-2xl border border-bp-border bg-bp-cream/60 p-3"
+              >
+                <p className="text-left text-[11px] font-semibold text-bp-slate">
+                  Add Material Item (e.g. Asian Paints ₹3500)
+                </p>
+                <div className="mt-1.5 flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={matNameDraft}
+                    onChange={(e) => setMatNameDraft(e.target.value)}
+                    placeholder="Item name"
+                    className="min-w-0 flex-1 rounded-xl border border-bp-border bg-white px-2.5 py-1.5 text-xs font-semibold text-bp-navy focus:border-bp-emerald focus:outline-none"
+                  />
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    value={matCostDraft}
+                    onChange={(e) => setMatCostDraft(e.target.value)}
+                    placeholder="₹ Cost"
+                    className="w-24 rounded-xl border border-bp-border bg-white px-2.5 py-1.5 text-xs font-bold text-bp-navy focus:border-bp-emerald focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddMaterialItem}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-bp-emerald text-white"
+                    aria-label="Add material item"
+                  >
+                    <Plus className="h-4 w-4" />
+                  </button>
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
           {/* Spoken Follow-Up Bubble */}
-          <div className="mt-3 flex items-center gap-3 rounded-2xl bg-bp-mint px-4 py-3">
+          <div className="mt-2.5 flex items-center gap-3 rounded-2xl bg-bp-mint px-4 py-2.5">
             <AudioLines className="h-6 w-6 shrink-0 text-bp-emerald" />
             <div className="min-w-0 flex-1 text-left">
               <p className="text-sm font-semibold leading-snug text-bp-navy">
@@ -475,36 +716,52 @@ export function QuickCheckSheet({
 
           {/* Contextual Quick Tap Chips */}
           {prompt.field === 'material_payer' && (
-            <div className="mt-3.5 grid grid-cols-2 gap-2.5">
-              <button
-                type="button"
-                onClick={() => handleApplyFollowUp('Client pays', 'material_payer')}
-                className={`flex items-center justify-center gap-2 rounded-full border px-3 py-2.5 text-sm font-semibold transition-colors ${
-                  deal.material_payer === 'client'
-                    ? 'border-bp-emerald bg-bp-mint text-bp-mintText'
-                    : 'border-bp-border bg-white text-bp-navy hover:bg-bp-cream'
-                }`}
-              >
-                <Building2 className="h-4 w-4 text-bp-navy/80" />
-                <span>Client Pays</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => handleApplyFollowUp('Worker pays', 'material_payer')}
-                className={`flex items-center justify-center gap-2 rounded-full border px-3 py-2.5 text-sm font-semibold transition-colors ${
-                  deal.material_payer === 'worker'
-                    ? 'border-bp-emerald bg-bp-mint text-bp-mintText'
-                    : 'border-bp-border bg-white text-bp-navy hover:bg-bp-cream'
-                }`}
-              >
-                <HardHat className="h-4 w-4 text-bp-navy/80" />
-                <span>Worker Pays</span>
-              </button>
+            <div className="mt-3 space-y-2">
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => handleApplyFollowUp('Client pays', 'material_payer')}
+                  className={`flex items-center justify-center gap-2 rounded-full border px-3 py-2 text-sm font-semibold transition-colors ${
+                    deal.material_payer === 'client'
+                      ? 'border-bp-emerald bg-bp-mint text-bp-mintText'
+                      : 'border-bp-border bg-white text-bp-navy hover:bg-bp-cream'
+                  }`}
+                >
+                  <Building2 className="h-4 w-4 text-bp-navy/80" />
+                  <span>Client Pays</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleApplyFollowUp('Worker pays', 'material_payer')}
+                  className={`flex items-center justify-center gap-2 rounded-full border px-3 py-2 text-sm font-semibold transition-colors ${
+                    deal.material_payer === 'worker'
+                      ? 'border-bp-emerald bg-bp-mint text-bp-mintText'
+                      : 'border-bp-border bg-white text-bp-navy hover:bg-bp-cream'
+                  }`}
+                >
+                  <HardHat className="h-4 w-4 text-bp-navy/80" />
+                  <span>Worker Pays</span>
+                </button>
+              </div>
+              {(deal.materials_list?.length ?? 0) > 0 && (
+                <button
+                  type="button"
+                  onClick={handleSetReimbursedMaterials}
+                  className={`flex w-full items-center justify-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold ${
+                    deal.material_payer === 'worker_reimbursed'
+                      ? 'border-bp-emerald bg-bp-mint text-bp-mintText'
+                      : 'border-bp-border bg-bp-cream/50 text-bp-navy hover:bg-bp-cream'
+                  }`}
+                >
+                  <Receipt className="h-3.5 w-3.5 text-bp-emerald" />
+                  <span>Worker buys materials &amp; bills Client extra (+₹{materialsTotal.toLocaleString('en-IN')})</span>
+                </button>
+              )}
             </div>
           )}
 
           {prompt.field === 'deadline_date' && (
-            <div className="mt-3.5 grid grid-cols-2 gap-2">
+            <div className="mt-3 grid grid-cols-2 gap-2">
               {['Today', 'Tomorrow', 'Sunday', 'In 3 days'].map((day) => (
                 <button
                   key={day}
@@ -526,7 +783,7 @@ export function QuickCheckSheet({
                 initial={{ opacity: 0, height: 0 }}
                 animate={{ opacity: 1, height: 'auto' }}
                 exit={{ opacity: 0, height: 0 }}
-                className="mt-3 overflow-hidden rounded-2xl border border-bp-amberSoft bg-bp-amberBg/60 p-3"
+                className="mt-2.5 overflow-hidden rounded-2xl border border-bp-amberSoft bg-bp-amberBg/60 p-3"
               >
                 <div className="grid grid-cols-2 gap-2.5">
                   <label className="block text-left text-[11px] font-semibold text-bp-amberText">
@@ -602,7 +859,7 @@ export function QuickCheckSheet({
               stopSpeaking();
               onLockAndSend(deal);
             }}
-            className="mt-3 flex w-full items-center justify-center gap-2 rounded-full bg-bp-emerald py-3.5 text-[15px] font-semibold text-white shadow-card transition-colors hover:bg-bp-emerald/95 active:scale-[0.99]"
+            className="mt-2.5 flex w-full items-center justify-center gap-2 rounded-full bg-bp-emerald py-3.5 text-[15px] font-semibold text-white shadow-card transition-colors hover:bg-bp-emerald/95 active:scale-[0.99]"
           >
             <Lock className="h-4 w-4" />
             <span>Lock &amp; Send on WhatsApp</span>

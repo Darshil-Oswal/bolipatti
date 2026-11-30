@@ -1,19 +1,23 @@
 import { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
+  Check,
   CheckCircle2,
   FileText,
   MessageCircle,
   Mic,
+  Pencil,
   Send,
   Square,
   Volume2,
   X,
 } from 'lucide-react';
-import type { AppLanguage, JobRecord } from '../types/job';
+import type { AppLanguage, EngineMode, JobRecord } from '../types/job';
 import { formatShortHash } from '../engine/crypto';
 import { normalizeText } from '../engine/localParser';
+import { getWorkerProfile, saveWorkerProfile } from '../store/vaultDb';
 import {
+  formatSpeechErrorMessage,
   isSpeechRecognitionSupported,
   playConfirmChime,
   speakText,
@@ -29,6 +33,7 @@ import {
 interface VaultScreenProps {
   jobs: JobRecord[];
   language: AppLanguage;
+  engineMode?: EngineMode | null;
   autoQueryNonce?: number;
   onOpenJob: (jobId: string) => void;
 }
@@ -104,9 +109,11 @@ function evaluateVaultQuery(
 function buildPaymentReminderText(job: JobRecord): string {
   const due = getJobDue(job);
   const shortHash = formatShortHash(job.sha256_hash);
+  const profile = getWorkerProfile();
+  const upiId = job.worker_upi || profile.worker_upi;
 
   return [
-    'Namaste! *BoliPatti Payment Reminder*',
+    `Namaste${job.customer_name ? ` ${job.customer_name}` : ''}! *BoliPatti Payment Reminder*`,
     '',
     `Hope you are doing well. Here is a gentle reminder for *${job.job_type}*:`,
     `• *Total Deal:* ₹${job.total_amount_inr.toLocaleString('en-IN')}`,
@@ -115,7 +122,7 @@ function buildPaymentReminderText(job: JobRecord): string {
     `• *Due Date:* ${job.deadline_date ?? 'As agreed'}`,
     `• *Receipt SHA-256:* \`${shortHash}\``,
     '',
-    `Kripya ₹${due.toLocaleString('en-IN')} UPI (*worker@upi*) par bhej dein.`,
+    `Kripya ₹${due.toLocaleString('en-IN')} UPI (*${upiId}*) par bhej dein.`,
     '_(Kindly pay the remaining balance via UPI when convenient. Thank you!)_',
   ].join('\n');
 }
@@ -123,15 +130,21 @@ function buildPaymentReminderText(job: JobRecord): string {
 export function VaultScreen({
   jobs,
   language,
+  engineMode = null,
   autoQueryNonce = 0,
   onOpenJob,
 }: VaultScreenProps) {
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
   const [isListening, setIsListening] = useState(false);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
   const [showQueryBar, setShowQueryBar] = useState(false);
   const [queryDraft, setQueryDraft] = useState('');
   const [queryResult, setQueryResult] = useState<VoiceQueryResult | null>(null);
   const [pdfNotice, setPdfNotice] = useState<string | null>(null);
+  const [workerProfile, setWorkerProfile] = useState(() => getWorkerProfile());
+  const [editingProfile, setEditingProfile] = useState(false);
+  const [workerNameInput, setWorkerNameInput] = useState(workerProfile.worker_name);
+  const [workerUpiInput, setWorkerUpiInput] = useState(workerProfile.worker_upi);
 
   const speechCtrlRef = useRef<SpeechController | null>(null);
   const lastAutoNonceRef = useRef(0);
@@ -169,36 +182,60 @@ export function VaultScreen({
   const handleVoicePillClick = () => {
     if (isListening) {
       speechCtrlRef.current?.stop();
-      setIsListening(false);
       return;
     }
 
+    stopSpeaking();
+    setVoiceError(null);
     setShowQueryBar(true);
+    const allowCloudAudio = engineMode === 'hybrid_ai';
 
-    if (!isSpeechRecognitionSupported()) {
+    if (!isSpeechRecognitionSupported() && !allowCloudAudio) {
+      setVoiceError(formatSpeechErrorMessage('unsupported', allowCloudAudio));
       runVaultQuery('Kitna baaki hai?');
       return;
     }
 
     speechCtrlRef.current = startSpeechRecognition({
       lang: language,
-      continuous: false,
+      continuous: true,
+      silenceTimeoutMs: 2500,
+      allowCloudAudioFallback: allowCloudAudio,
       onStart: () => setIsListening(true),
       onInterim: (t) => setQueryDraft(t),
       onFinal: (t) => {
         setIsListening(false);
+        setVoiceError(null);
         setQueryDraft(t);
         runVaultQuery(t);
       },
-      onError: () => {
+      onError: (err) => {
         setIsListening(false);
+        if (err !== 'aborted') {
+          setVoiceError(formatSpeechErrorMessage(err, allowCloudAudio));
+        }
       },
       onEnd: () => setIsListening(false),
     });
   };
 
+  const handleSaveWorkerProfile = (e: React.FormEvent) => {
+    e.preventDefault();
+    const saved = saveWorkerProfile({
+      worker_name: workerNameInput,
+      worker_upi: workerUpiInput,
+    });
+    setWorkerProfile(saved);
+    setWorkerNameInput(saved.worker_name);
+    setWorkerUpiInput(saved.worker_upi);
+    setEditingProfile(false);
+    playConfirmChime();
+  };
+
   const handleExportPdf = () => {
     const fileName = exportIncomeProofPdf(jobs, {
+      workerName: workerProfile.worker_name,
+      upiId: workerProfile.worker_upi,
       periodLabel: 'Nov 2026',
     });
     playConfirmChime();
@@ -223,13 +260,74 @@ export function VaultScreen({
     <div className="flex flex-1 flex-col px-4 pb-5 pt-2">
       {/* Header: My Vault + Nov 2026 pill matching 04-vault.png */}
       <div className="flex items-center justify-between px-1">
-        <h1 className="text-[24px] font-extrabold tracking-tight text-bp-navy">
-          My Vault
-        </h1>
+        <div>
+          <h1 className="text-[24px] font-extrabold tracking-tight text-bp-navy">
+            My Vault
+          </h1>
+          <button
+            type="button"
+            onClick={() => setEditingProfile((v) => !v)}
+            className="mt-0.5 inline-flex items-center gap-1 text-[11px] font-medium text-bp-slate hover:text-bp-navy"
+          >
+            <span>
+              {workerProfile.worker_name} • {workerProfile.worker_upi}
+            </span>
+            <Pencil className="h-3 w-3 text-bp-emerald" />
+          </button>
+        </div>
         <span className="rounded-full border border-bp-navy/20 bg-white px-3.5 py-1 text-xs font-semibold text-bp-navy shadow-sm">
           Nov 2026
         </span>
       </div>
+
+      {/* Inline Editable Worker Name & UPI ID */}
+      <AnimatePresence>
+        {editingProfile && (
+          <motion.form
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: 'auto' }}
+            exit={{ opacity: 0, height: 0 }}
+            onSubmit={handleSaveWorkerProfile}
+            className="mt-2.5 overflow-hidden rounded-2xl border border-bp-border bg-white p-3 shadow-sm"
+          >
+            <p className="text-[11px] font-bold uppercase tracking-wide text-bp-slate">
+              Worker Profile (Shown on Receipts &amp; UPI QR)
+            </p>
+            <div className="mt-2 grid grid-cols-2 gap-2">
+              <input
+                type="text"
+                value={workerNameInput}
+                onChange={(e) => setWorkerNameInput(e.target.value)}
+                placeholder="Your Name"
+                className="rounded-xl border border-bp-border bg-bp-cream/60 px-2.5 py-1.5 text-xs font-semibold text-bp-navy focus:border-bp-emerald focus:outline-none"
+              />
+              <input
+                type="text"
+                value={workerUpiInput}
+                onChange={(e) => setWorkerUpiInput(e.target.value)}
+                placeholder="yourname@upi"
+                className="rounded-xl border border-bp-border bg-bp-cream/60 px-2.5 py-1.5 text-xs font-semibold text-bp-navy focus:border-bp-emerald focus:outline-none"
+              />
+            </div>
+            <div className="mt-2 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEditingProfile(false)}
+                className="rounded-full px-3 py-1 text-xs font-semibold text-bp-slate"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="inline-flex items-center gap-1 rounded-full bg-bp-emerald px-3 py-1 text-xs font-semibold text-white"
+              >
+                <Check className="h-3 w-3" />
+                <span>Save</span>
+              </button>
+            </div>
+          </motion.form>
+        )}
+      </AnimatePresence>
 
       {/* Deep-Navy (#0F172A) Hero Card */}
       <div className="mt-3 rounded-[24px] bg-[#0F172A] p-5 text-white shadow-xl">
@@ -300,6 +398,7 @@ export function VaultScreen({
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
+                  setVoiceError(null);
                   runVaultQuery(queryDraft);
                 }}
                 className="mt-2 flex items-center gap-1.5"
@@ -319,6 +418,11 @@ export function VaultScreen({
                   <Send className="h-3.5 w-3.5" />
                 </button>
               </form>
+              {voiceError && (
+                <p className="mt-2 rounded-xl bg-amber-500/20 px-2.5 py-1.5 text-[11px] font-medium text-amber-200">
+                  {voiceError}
+                </p>
+              )}
             </motion.div>
           )}
         </AnimatePresence>
@@ -423,6 +527,11 @@ export function VaultScreen({
                   <h2 className="text-[17px] font-bold leading-snug text-bp-navy">
                     {job.job_type}
                   </h2>
+                  {job.customer_name && (
+                    <p className="text-xs font-medium text-bp-slate">
+                      {job.customer_name}
+                    </p>
+                  )}
                   <p className="mt-0.5 text-[18px] font-extrabold text-bp-navy">
                     ₹{job.total_amount_inr.toLocaleString('en-IN')}
                   </p>

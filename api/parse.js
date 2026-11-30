@@ -10,18 +10,20 @@ function getCloudProviderConfig() {
 
 function buildExtractionPrompt(text, language, localDraft) {
   return [
-    'Extract structured Indian informal job-contract details from the worker speech transcript.',
+    'Extract structured Indian informal job-contract details from the worker speech transcript (Hindi, Marathi, Hinglish, Marathlish, or Indian English).',
     `Language hint: ${language || 'hi-IN'}.`,
     `Local draft hint (may have missing or misheard fields): ${JSON.stringify(localDraft || {})}`,
     `Transcript: "${text}"`,
     'Return ONLY valid JSON with these exact keys:',
     '{',
-    '  "job_type": string (short 2-3 word title in English Title Case, e.g. "Hall Painting"),',
-    '  "total_amount_inr": number (0 if not stated),',
-    '  "advance_paid_inr": number (0 if not stated),',
-    '  "material_payer": "client" | "worker" | null,',
-    '  "deadline_date": string | null (e.g. "Sunday", "Tomorrow", "In 3 days", or null),',
-    '  "addendums": [{ "description": string, "amount_inr": number }]',
+    '  "customer_name": string (empty string "" if not stated, e.g. "Sharma ji", "Mrs. Deshmukh"),',
+    '  "job_type": string (short 2-3 word title in English Title Case, e.g. "Wall Painting"),',
+    '  "total_amount_inr": number (0 if not stated; total contract amount including addendums),',
+    '  "advance_paid_inr": number (0 if not stated; ONLY money received upfront as advance/kharchi),',
+    '  "material_payer": "client" | "worker" | "worker_reimbursed" | null,',
+    '  "deadline_date": string | null (e.g. "Sunday", "Tomorrow", "In 3 days", "20 Jan"; null if invalid calendar date like 30 Feb or omitted),',
+    '  "addendums": [{ "description": string, "amount_inr": number }],',
+    '  "materials_list": [{ "name": string, "cost_inr": number, "qty": string }]',
     '}',
   ].join('\n');
 }
@@ -35,7 +37,7 @@ function parseJsonFromModelText(rawText) {
 }
 
 async function callGeminiExtract(apiKey, prompt, signal) {
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
   const resp = await fetch(endpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

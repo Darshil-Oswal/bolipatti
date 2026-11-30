@@ -50,6 +50,8 @@ declare global {
   }
 }
 
+export type VoiceEngineKind = 'web_speech' | 'cloud_audio';
+
 export interface SpeechController {
   stop: () => void;
   abort: () => void;
@@ -58,7 +60,11 @@ export interface SpeechController {
 export interface ListenCallbacks {
   lang: AppLanguage;
   continuous?: boolean;
+  silenceTimeoutMs?: number;
+  allowCloudAudioFallback?: boolean;
   onStart?: () => void;
+  onModeChange?: (mode: VoiceEngineKind) => void;
+  onVolume?: (level: number) => void;
   onInterim?: (transcript: string) => void;
   onFinal?: (transcript: string) => void;
   onError?: (errorCode: string) => void;
@@ -77,6 +83,139 @@ function getSpeechRecognitionCtor(): SpeechRecognitionConstructor | null {
 
 export function isSpeechRecognitionSupported(): boolean {
   return getSpeechRecognitionCtor() !== null;
+}
+
+function isBraveBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return Boolean((navigator as { brave?: unknown }).brave);
+}
+
+export function isSecureMicContext(): boolean {
+  if (typeof window === 'undefined') return true;
+  if (window.isSecureContext) return true;
+  const host = window.location?.hostname ?? '';
+  return host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+}
+
+export function getBrowserSpeechHint(allowCloudAudioFallback = false): string | null {
+  if (typeof navigator === 'undefined') return null;
+  if (!isSecureMicContext()) {
+    return 'Voice mic is blocked on plain HTTP IP URLs — use http://localhost:3000 or an HTTPS Vercel link, or tap "Type or edit".';
+  }
+  if (isBraveBrowser()) {
+    return allowCloudAudioFallback
+      ? 'Brave blocks browser Speech API — BoliPatti will use AI Voice recording fallback automatically.'
+      : 'Brave blocks Chrome Voice Recognition — open in Google Chrome, add GEMINI_API_KEY, or tap "Type or edit".';
+  }
+  if (!isSpeechRecognitionSupported()) {
+    return allowCloudAudioFallback
+      ? 'Browser lacks Web Speech API — BoliPatti will use AI Voice recording fallback when you tap the mic.'
+      : 'Live voice mic works best in Google Chrome or Edge — tap "Type or edit" below anytime.';
+  }
+  const ua = navigator.userAgent || '';
+  if (/Firefox|FxiOS/i.test(ua)) {
+    return allowCloudAudioFallback
+      ? 'Firefox uses AI Voice recording fallback — tap the mic to record.'
+      : 'Firefox has limited SpeechRecognition — use Chrome/Edge or tap "Type or edit" anytime.';
+  }
+  if (/Safari/i.test(ua) && !/Chrome|Chromium|Edg|OPR|CriOS|Android/i.test(ua)) {
+    return allowCloudAudioFallback
+      ? 'Safari may use AI Voice recording fallback for Hinglish/Devanagari.'
+      : 'Safari may cut off Hinglish/Devanagari speech — Chrome or "Type or edit" works best.';
+  }
+  return null;
+}
+
+export function formatSpeechErrorMessage(
+  errorCode: string,
+  allowCloudAudioFallback = false
+): string {
+  switch (errorCode) {
+    case 'insecure-context':
+      return 'Browser blocked microphone because this URL is not HTTPS/localhost. Open localhost or your HTTPS link, or use Type.';
+    case 'not-allowed':
+    case 'service-not-allowed':
+      return 'Microphone permission denied — click the lock/mic icon in your browser address bar, set Microphone to Allow, then tap the orb again.';
+    case 'audio-capture':
+      return 'No working microphone found — plug in or enable a mic in OS Sound settings, then try again.';
+    case 'network':
+      return allowCloudAudioFallback
+        ? 'Could not reach speech server — check your internet connection or use Type below.'
+        : 'Browser speech service returned a network error (common in Brave, offline mode, VPNs, or Edge Privacy Speech off). Open in Chrome online, add GEMINI_API_KEY, or type below.';
+    case 'language-not-supported':
+      return 'Selected speech language is unavailable on this device — switch language (HI/EN) or type below.';
+    case 'unsupported':
+      return 'Live voice mic is unavailable in this browser — use Google Chrome or tap Type below.';
+    case 'cloud_stt_failed':
+      return 'Could not transcribe audio clip cleanly — speak close to the mic or type below.';
+    case 'no-speech':
+      return 'No speech detected — check that your mic is unmuted, speak clearly, and try again.';
+    default:
+      return 'Could not capture voice clearly — please try again or tap Type.';
+  }
+}
+
+/**
+ * Deduplicates overlapping/cumulative SpeechRecognition segments (notably Chrome Android's
+ * `continuous = true` bug where newer results repeat earlier transcript prefixes).
+ */
+export function mergeSpeechSegments(segments: string[]): string {
+  const merged: string[] = [];
+
+  for (const rawSeg of segments) {
+    const seg = rawSeg.trim().replace(/\s+/g, ' ');
+    if (!seg) continue;
+
+    if (merged.length === 0) {
+      merged.push(seg);
+      continue;
+    }
+
+    const prev = merged[merged.length - 1];
+    const prevLower = prev.toLowerCase();
+    const segLower = seg.toLowerCase();
+
+    if (prevLower === segLower || prevLower.endsWith(segLower)) {
+      continue;
+    }
+
+    if (segLower.startsWith(prevLower)) {
+      merged[merged.length - 1] = seg;
+      continue;
+    }
+
+    // Check word-level suffix/prefix overlap (e.g. ["25000 ka", "ka kul kaam"] -> "25000 ka kul kaam")
+    const prevWords = prev.split(' ');
+    const segWords = seg.split(' ');
+    const maxOverlap = Math.min(4, prevWords.length, segWords.length);
+    let overlapLen = 0;
+
+    for (let k = maxOverlap; k >= 1; k -= 1) {
+      const suffix = prevWords.slice(-k).join(' ').toLowerCase();
+      const prefix = segWords.slice(0, k).join(' ').toLowerCase();
+      if (suffix === prefix) {
+        overlapLen = k;
+        break;
+      }
+    }
+
+    if (overlapLen > 0) {
+      const remaining = segWords.slice(overlapLen).join(' ');
+      if (remaining) {
+        merged[merged.length - 1] = `${prev} ${remaining}`.trim();
+      }
+    } else {
+      merged.push(seg);
+    }
+  }
+
+  return merged.join(' ').trim();
+}
+
+function getLanguageFallbackChain(lang: AppLanguage): string[] {
+  if (lang === 'mr-IN') return ['mr-IN', 'hi-IN', 'en-IN'];
+  if (lang === 'hi-IN') return ['hi-IN', 'en-IN', 'en-US'];
+  return ['en-IN', 'en-US'];
 }
 
 export function isSpeechSynthesisSupported(): boolean {
@@ -124,11 +263,6 @@ function scoreVoiceQuality(voice: SpeechSynthesisVoice): number {
   return score;
 }
 
-/**
- * Selects the highest-quality voice for hi-IN, mr-IN, or en-IN.
- * For mr-IN, if no Marathi voice is installed on the device, falls back to an hi-IN voice
- * so Devanagari Marathi text is spoken cleanly instead of being skipped by an English voice.
- */
 function pickBestVoice(
   voices: SpeechSynthesisVoice[],
   lang: AppLanguage
@@ -147,7 +281,6 @@ function pickBestVoice(
     if (mrExact.length > 0) return rank(mrExact);
     const mrAny = byTag('mr');
     if (mrAny.length > 0) return rank(mrAny);
-    // Devanagari fallback: Hindi voice pronounces Devanagari Marathi cleanly
     const hiFallback = byTag('hi-in');
     if (hiFallback.length > 0) return rank(hiFallback);
     const hiAny = byTag('hi');
@@ -164,141 +297,655 @@ function pickBestVoice(
         /(india|neerja|prabhat|heera|ravi)/i.test(v.name)
     );
     if (indiaNamed.length > 0) return rank(indiaNamed);
-    const enGb = byTag('en-gb');
-    if (enGb.length > 0) return rank(enGb);
     const enAny = byTag('en');
     return rank(enAny);
   }
 
-  // hi-IN
   const hiExact = byTag('hi-in');
   if (hiExact.length > 0) return rank(hiExact);
   const hiAny = byTag('hi');
   return rank(hiAny);
 }
 
+async function blobToBase64(blob: Blob): Promise<string> {
+  const buffer = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+async function transcribeRecordedAudioBlob(
+  blob: Blob,
+  language: AppLanguage
+): Promise<string | null> {
+  try {
+    const audioBase64 = await blobToBase64(blob);
+    const resp = await fetch('/api/transcribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        audioBase64,
+        mimeType: blob.type || 'audio/webm',
+        language,
+      }),
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as { ok?: boolean; transcript?: string };
+    if (data.ok && typeof data.transcript === 'string' && data.transcript.trim()) {
+      return data.transcript.trim();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Starts browser speech recognition safely for hi-IN / mr-IN / en-IN.
- * Automatically retries mr-IN with hi-IN if the browser lacks native mr-IN STT support.
+ * Starts browser speech recognition safely for hi-IN / mr-IN / en-IN:
+ * - Validates secure origin (`localhost` / HTTPS) before failing obscurely
+ * - Keeps synchronous click activation gesture when launching Web Speech API
+ * - Probes hardware microphone volume (`onVolume`) cleanly without blocking Web Speech
+ * - Deduplicates Android Chrome cumulative `continuous = true` results (`mergeSpeechSegments`)
+ * - Auto-restarts seamlessly across premature Chrome `onend`/`no-speech` pauses until 2.5s real silence
+ * - Falls back automatically to `MediaRecorder` -> `/api/transcribe` when `allowCloudAudioFallback` is enabled
  */
 export function startSpeechRecognition(
   callbacks: ListenCallbacks
 ): SpeechController | null {
+  if (!isSecureMicContext()) {
+    callbacks.onError?.('insecure-context');
+    return null;
+  }
+
   const Ctor = getSpeechRecognitionCtor();
-  if (!Ctor) {
+  const allowCloudFallback = Boolean(callbacks.allowCloudAudioFallback);
+  const canUseMediaRecorder =
+    typeof navigator !== 'undefined' &&
+    Boolean(navigator.mediaDevices?.getUserMedia) &&
+    typeof MediaRecorder !== 'undefined';
+
+  if (!Ctor && !(allowCloudFallback && canUseMediaRecorder)) {
     callbacks.onError?.('unsupported');
     return null;
   }
 
+  const continuousMode = callbacks.continuous ?? true;
+  const silenceMs = callbacks.silenceTimeoutMs ?? 2500;
+  const idleMs = 10000;
+  const languageChain = getLanguageFallbackChain(callbacks.lang);
+
   let activeInstance: SpeechRecognitionLike | null = null;
   let manuallyStopped = false;
-  let retriedFallback = false;
+  let aborted = false;
+  let finalDispatched = false;
+  let startedNotified = false;
+  let langChainIdx = 0;
+  let restartsLeft = 8;
+  let retriedWithoutStream = false;
 
-  const launch = (recognitionLang: AppLanguage) => {
+  let silenceTimer: number | null = null;
+  let idleTimer: number | null = null;
+  let restartTimer: number | null = null;
+  let manualStopFlushTimer: number | null = null;
+  let startDelayTimer: number | null = null;
+
+  const startedAt = Date.now();
+  let lastSpeechAt = 0;
+  let hasReceivedSpeech = false;
+  let committedChunks: string[] = [];
+  let currentFinals: string[] = [];
+  let currentInterim = '';
+  let accumulatedText = '';
+
+  // Auxiliary real-mic stream + VU analyser + optional cloud MediaRecorder
+  let activeMode: VoiceEngineKind = Ctor ? 'web_speech' : 'cloud_audio';
+  let micStream: MediaStream | null = null;
+  let audioCtx: AudioContext | null = null;
+  let volumePollTimer: number | null = null;
+  let mediaRecorder: MediaRecorder | null = null;
+  let recordedChunks: Blob[] = [];
+  let recorderStopped = false;
+  let cloudVadSpoken = false;
+  let cloudVadLastSpeechAt = Date.now();
+
+  const clearTimers = () => {
+    if (silenceTimer !== null) {
+      window.clearTimeout(silenceTimer);
+      silenceTimer = null;
+    }
+    if (idleTimer !== null) {
+      window.clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+    if (restartTimer !== null) {
+      window.clearTimeout(restartTimer);
+      restartTimer = null;
+    }
+    if (manualStopFlushTimer !== null) {
+      window.clearTimeout(manualStopFlushTimer);
+      manualStopFlushTimer = null;
+    }
+    if (startDelayTimer !== null) {
+      window.clearTimeout(startDelayTimer);
+      startDelayTimer = null;
+    }
+  };
+
+  const releaseAuxAudio = () => {
+    if (volumePollTimer !== null) {
+      window.clearInterval(volumePollTimer);
+      volumePollTimer = null;
+    }
+    callbacks.onVolume?.(0);
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+      try {
+        mediaRecorder.stop();
+      } catch {
+        // Ignore recorder stop errors
+      }
+    }
+    mediaRecorder = null;
+    if (audioCtx) {
+      try {
+        void audioCtx.close();
+      } catch {
+        // Ignore AudioContext close error
+      }
+      audioCtx = null;
+    }
+    if (micStream) {
+      for (const track of micStream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // Ignore track stop error
+        }
+      }
+      micStream = null;
+    }
+  };
+
+  const emitFinal = (text: string) => {
+    const clean = text.trim().replace(/\s+/g, ' ');
+    if (!clean || finalDispatched || aborted) return;
+    finalDispatched = true;
+    clearTimers();
+    releaseAuxAudio();
+    callbacks.onFinal?.(clean);
+  };
+
+  const emitErrorAndEnd = (code: string) => {
+    if (finalDispatched || aborted) return;
+    finalDispatched = true;
+    clearTimers();
+    releaseAuxAudio();
+    callbacks.onError?.(code);
+    callbacks.onEnd?.();
+  };
+
+  const notifyStartedOnce = () => {
+    if (startedNotified) return;
+    startedNotified = true;
+    callbacks.onModeChange?.(activeMode);
+    callbacks.onStart?.();
+  };
+
+  const finishCloudAudioRecording = () => {
+    if (recorderStopped || !mediaRecorder) return;
+    recorderStopped = true;
+    clearTimers();
+
+    const recorder = mediaRecorder;
+    recorder.onstop = async () => {
+      const mimeType = recorder.mimeType || recordedChunks[0]?.type || 'audio/webm';
+      const blob = new Blob(recordedChunks, { type: mimeType });
+      releaseAuxAudio();
+
+      if (aborted || blob.size < 400) {
+        if (!aborted) emitErrorAndEnd('no-speech');
+        return;
+      }
+
+      callbacks.onInterim?.('Transcribing voice...');
+      const transcript = await transcribeRecordedAudioBlob(blob, callbacks.lang);
+      if (aborted) return;
+
+      if (transcript) {
+        emitFinal(transcript);
+        callbacks.onEnd?.();
+      } else {
+        emitErrorAndEnd('cloud_stt_failed');
+      }
+    };
+
+    try {
+      if (recorder.state !== 'inactive') {
+        recorder.stop();
+      }
+    } catch {
+      emitErrorAndEnd('cloud_stt_failed');
+    }
+  };
+
+  const initAuxMicMonitor = async (startCloudRecorderImmediately: boolean) => {
+    if (
+      aborted ||
+      finalDispatched ||
+      !navigator.mediaDevices?.getUserMedia
+    ) {
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+
+      if (aborted || finalDispatched || manuallyStopped) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
+      micStream = stream;
+
+      // Live RMS volume meter via Web Audio AnalyserNode
+      const AudioCtx = window.AudioContext ?? window.webkitAudioContext;
+      if (AudioCtx) {
+        try {
+          audioCtx = new AudioCtx();
+          const source = audioCtx.createMediaStreamSource(stream);
+          const analyser = audioCtx.createAnalyser();
+          analyser.fftSize = 512;
+          source.connect(analyser);
+          const dataArray = new Uint8Array(analyser.frequencyBinCount);
+
+          volumePollTimer = window.setInterval(() => {
+            if (aborted || finalDispatched) return;
+            analyser.getByteTimeDomainData(dataArray);
+            let sumSq = 0;
+            for (let i = 0; i < dataArray.length; i += 1) {
+              const norm = (dataArray[i] - 128) / 128;
+              sumSq += norm * norm;
+            }
+            const rms = Math.sqrt(sumSq / dataArray.length);
+            const scaled = Math.min(1, Math.max(0, rms * 4.2));
+            callbacks.onVolume?.(scaled);
+
+            // Cloud audio VAD auto-stop after 2.5s post-speech silence
+            if (activeMode === 'cloud_audio' && !recorderStopped) {
+              if (rms > 0.025) {
+                cloudVadSpoken = true;
+                cloudVadLastSpeechAt = Date.now();
+              } else if (cloudVadSpoken && Date.now() - cloudVadLastSpeechAt >= silenceMs) {
+                finishCloudAudioRecording();
+              }
+            }
+          }, 70);
+        } catch {
+          // Non-fatal if AudioContext unavailable
+        }
+      }
+
+      if ((allowCloudFallback || startCloudRecorderImmediately) && typeof MediaRecorder !== 'undefined') {
+        try {
+          const mimeCandidates = [
+            'audio/webm;codecs=opus',
+            'audio/webm',
+            'audio/mp4',
+          ];
+          const supportedMime = mimeCandidates.find((m) =>
+            MediaRecorder.isTypeSupported?.(m)
+          );
+          const recorder = supportedMime
+            ? new MediaRecorder(stream, { mimeType: supportedMime })
+            : new MediaRecorder(stream);
+          mediaRecorder = recorder;
+          recordedChunks = [];
+          recorder.ondataavailable = (ev) => {
+            if (ev.data && ev.data.size > 0) {
+              recordedChunks.push(ev.data);
+            }
+          };
+          recorder.start(250);
+
+          if (startCloudRecorderImmediately) {
+            activeMode = 'cloud_audio';
+            notifyStartedOnce();
+            cloudVadLastSpeechAt = Date.now();
+            idleTimer = window.setTimeout(() => {
+              if (activeMode === 'cloud_audio' && !cloudVadSpoken && !recorderStopped) {
+                finishCloudAudioRecording();
+              }
+            }, idleMs);
+          }
+        } catch {
+          if (startCloudRecorderImmediately) {
+            emitErrorAndEnd('unsupported');
+          }
+        }
+      }
+    } catch (err) {
+      const errName = (err as Error)?.name || '';
+      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+        try {
+          activeInstance?.abort();
+        } catch {
+          // Ignore
+        }
+        emitErrorAndEnd('not-allowed');
+      } else if (startCloudRecorderImmediately) {
+        emitErrorAndEnd(errName === 'NotFoundError' ? 'audio-capture' : 'unsupported');
+      }
+    }
+  };
+
+  const switchToCloudAudioMode = (): boolean => {
+    if (!allowCloudFallback || !canUseMediaRecorder || activeMode === 'cloud_audio') {
+      return false;
+    }
+    activeMode = 'cloud_audio';
+    try {
+      activeInstance?.abort();
+    } catch {
+      // Ignore
+    }
+    activeInstance = null;
+    callbacks.onModeChange?.('cloud_audio');
+
+    if (mediaRecorder && mediaRecorder.state === 'recording') {
+      notifyStartedOnce();
+      cloudVadLastSpeechAt = Date.now();
+      return true;
+    }
+    void initAuxMicMonitor(true);
+    return true;
+  };
+
+  const resetSilenceDebounce = () => {
+    if (idleTimer !== null) {
+      window.clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+    if (silenceTimer !== null) {
+      window.clearTimeout(silenceTimer);
+      silenceTimer = null;
+    }
+    if (continuousMode) {
+      silenceTimer = window.setTimeout(() => {
+        if (aborted || finalDispatched) return;
+        manuallyStopped = true;
+        if (activeMode === 'cloud_audio') {
+          finishCloudAudioRecording();
+          return;
+        }
+        try {
+          activeInstance?.stop();
+        } catch {
+          // Handled by flush timer
+        }
+        manualStopFlushTimer = window.setTimeout(() => {
+          if (accumulatedText.trim() && !finalDispatched) {
+            emitFinal(accumulatedText);
+            callbacks.onEnd?.();
+          }
+        }, 700);
+      }, silenceMs);
+    }
+  };
+
+  const launchWebSpeech = (langTag: string) => {
+    if (!Ctor || aborted || finalDispatched || activeMode === 'cloud_audio') return;
+
     try {
       const recognition = new Ctor();
       activeInstance = recognition;
-      recognition.lang = recognitionLang;
-      recognition.continuous = callbacks.continuous ?? false;
+
+      recognition.lang = langTag;
+      recognition.continuous = continuousMode;
       recognition.interimResults = true;
-      recognition.maxAlternatives = 3;
+      recognition.maxAlternatives = 1;
 
-      let finalBuffer = '';
-      let latestInterim = '';
-      let finalDispatched = false;
-
-      const emitFinal = (text: string) => {
-        const clean = text.trim();
-        if (!clean || finalDispatched) return;
-        finalDispatched = true;
-        callbacks.onFinal?.(clean);
-      };
+      currentFinals = [];
+      currentInterim = '';
 
       recognition.onstart = () => {
-        callbacks.onStart?.();
+        if (activeInstance !== recognition || aborted) return;
+        notifyStartedOnce();
+        // Start hardware VU monitor only after Web Speech successfully opened the mic
+        if ((callbacks.onVolume || allowCloudFallback) && !micStream && !retriedWithoutStream) {
+          void initAuxMicMonitor(false);
+        }
+        if (continuousMode && !hasReceivedSpeech && idleTimer === null) {
+          const remainingIdle = Math.max(2500, idleMs - (Date.now() - startedAt));
+          idleTimer = window.setTimeout(() => {
+            if (!hasReceivedSpeech && !accumulatedText.trim() && !finalDispatched) {
+              manuallyStopped = true;
+              try {
+                recognition.stop();
+              } catch {
+                emitErrorAndEnd('no-speech');
+              }
+            }
+          }, remainingIdle);
+        }
       };
 
       recognition.onresult = (event: SpeechRecognitionEventLike) => {
+        if (activeInstance !== recognition || aborted) return;
+
         const finals: string[] = [];
         const interims: string[] = [];
 
         for (let i = 0; i < event.results.length; i += 1) {
-          const result = event.results[i];
-          const text = (result[0]?.transcript ?? '').trim();
+          const res = event.results[i];
+          const text = (res[0]?.transcript ?? '').trim();
           if (!text) continue;
-          if (result.isFinal) {
+          if (res.isFinal) {
             finals.push(text);
           } else {
             interims.push(text);
           }
         }
 
-        finalBuffer = finals.join(' ').trim();
-        latestInterim = interims.join(' ').trim();
+        currentFinals = finals;
+        currentInterim = interims[interims.length - 1] ?? '';
 
-        const combined = [finalBuffer, latestInterim].filter(Boolean).join(' ').trim();
+        const allPieces = [
+          ...committedChunks,
+          ...currentFinals,
+          ...(currentInterim ? [currentInterim] : []),
+        ];
+        const combined = mergeSpeechSegments(allPieces);
+
         if (combined) {
+          hasReceivedSpeech = true;
+          lastSpeechAt = Date.now();
+          accumulatedText = combined;
           callbacks.onInterim?.(combined);
-        }
-        if (finalBuffer && !callbacks.continuous) {
-          emitFinal(finalBuffer);
+          resetSilenceDebounce();
         }
       };
 
       recognition.onerror = (event: SpeechRecognitionErrorEventLike) => {
-        if (
-          event.error === 'language-not-supported' &&
-          recognitionLang === 'mr-IN' &&
-          !retriedFallback &&
-          !manuallyStopped
-        ) {
-          retriedFallback = true;
-          launch('hi-IN');
+        if (activeInstance !== recognition || aborted || finalDispatched) return;
+        const code = event.error || 'recognition_error';
+
+        if (code === 'language-not-supported' && langChainIdx + 1 < languageChain.length) {
+          langChainIdx += 1;
+          activeInstance = null;
+          launchWebSpeech(languageChain[langChainIdx]);
           return;
         }
 
-        const pending = (finalBuffer || latestInterim).trim();
-        if (pending && (event.error === 'aborted' || event.error === 'no-speech')) {
+        if (code === 'audio-capture' && micStream && !retriedWithoutStream) {
+          retriedWithoutStream = true;
+          releaseAuxAudio();
+          activeInstance = null;
+          launchWebSpeech(languageChain[langChainIdx]);
           return;
         }
-        callbacks.onError?.(event.error || 'recognition_error');
+
+        if (
+          (code === 'network' || code === 'service-not-allowed' || code === 'language-not-supported') &&
+          switchToCloudAudioMode()
+        ) {
+          return;
+        }
+
+        if (code === 'no-speech' && !manuallyStopped) {
+          const elapsed = Date.now() - startedAt;
+          const withinPreSpeechIdle = !hasReceivedSpeech && elapsed < idleMs - 1200;
+          const withinPostSpeechPause =
+            hasReceivedSpeech && Date.now() - lastSpeechAt < silenceMs - 200;
+          if ((withinPreSpeechIdle || withinPostSpeechPause) && restartsLeft > 0) {
+            // Let onend handle seamless restart
+            return;
+          }
+        }
+
+        if (code === 'aborted' && (manuallyStopped || accumulatedText.trim())) {
+          return;
+        }
+
+        emitErrorAndEnd(code);
       };
 
       recognition.onend = () => {
-        if (retriedFallback && activeInstance !== recognition) {
+        if (activeInstance !== recognition || aborted || finalDispatched || activeMode === 'cloud_audio') {
           return;
         }
-        const fallbackText = (finalBuffer || latestInterim).trim();
-        if (fallbackText && !finalDispatched) {
-          emitFinal(fallbackText);
+
+        // Persist finalized AND trailing interim segments across restarts without losing words
+        const endingPieces = [
+          ...committedChunks,
+          ...currentFinals,
+          ...(currentInterim ? [currentInterim] : []),
+        ];
+        const combinedNow = mergeSpeechSegments(endingPieces);
+        if (combinedNow) {
+          committedChunks = [combinedNow];
+          accumulatedText = combinedNow;
         }
-        callbacks.onEnd?.();
+
+        const now = Date.now();
+        const silenceRestartWindow = Math.max(0, silenceMs - Math.min(250, silenceMs * 0.25));
+        const stillWaitingSilence =
+          continuousMode &&
+          !manuallyStopped &&
+          restartsLeft > 0 &&
+          ((hasReceivedSpeech && now - lastSpeechAt < silenceRestartWindow) ||
+            (!hasReceivedSpeech && now - startedAt < idleMs - 1200));
+
+        if (stillWaitingSilence) {
+          restartsLeft -= 1;
+          restartTimer = window.setTimeout(() => {
+            if (!aborted && !manuallyStopped && !finalDispatched) {
+              launchWebSpeech(languageChain[langChainIdx]);
+            }
+          }, 50);
+          return;
+        }
+
+        clearTimers();
+        releaseAuxAudio();
+
+        const finalOut = accumulatedText.trim();
+        if (finalOut) {
+          emitFinal(finalOut);
+          callbacks.onEnd?.();
+        } else {
+          emitErrorAndEnd('no-speech');
+        }
       };
 
       recognition.start();
     } catch {
-      callbacks.onError?.('start_failed');
+      if (!switchToCloudAudioMode()) {
+        emitErrorAndEnd('start_failed');
+      }
     }
   };
 
-  launch(callbacks.lang);
+  if (Ctor) {
+    // Only delay if TTS is actively speaking right now (prevents Chrome TTS/mic hardware clash)
+    let ttsActive = false;
+    if (isSpeechSynthesisSupported()) {
+      try {
+        ttsActive =
+          window.speechSynthesis.speaking || window.speechSynthesis.pending;
+        if (ttsActive) {
+          window.speechSynthesis.cancel();
+        }
+      } catch {
+        ttsActive = false;
+      }
+    }
+
+    if (ttsActive) {
+      startDelayTimer = window.setTimeout(() => {
+        launchWebSpeech(languageChain[0]);
+      }, 140);
+    } else {
+      // Synchronous on user click stack so browser user-activation gesture is preserved
+      launchWebSpeech(languageChain[0]);
+    }
+  } else {
+    void initAuxMicMonitor(true);
+  }
 
   return {
     stop: () => {
       manuallyStopped = true;
+      if (silenceTimer !== null) {
+        window.clearTimeout(silenceTimer);
+        silenceTimer = null;
+      }
+      if (idleTimer !== null) {
+        window.clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      if (activeMode === 'cloud_audio') {
+        finishCloudAudioRecording();
+        return;
+      }
       try {
         activeInstance?.stop();
       } catch {
-        // Ignore stop errors if already ended
+        // Ignore if already ended
+      }
+      if (!finalDispatched) {
+        manualStopFlushTimer = window.setTimeout(() => {
+          if (finalDispatched || aborted) return;
+          const out = accumulatedText.trim();
+          if (out) {
+            emitFinal(out);
+            callbacks.onEnd?.();
+          } else {
+            emitErrorAndEnd('no-speech');
+          }
+        }, 850);
       }
     },
     abort: () => {
+      aborted = true;
       manuallyStopped = true;
+      clearTimers();
       try {
         activeInstance?.abort();
       } catch {
         // Ignore abort errors
       }
+      activeInstance = null;
+      releaseAuxAudio();
     },
   };
 }
@@ -396,19 +1043,18 @@ export function playConfirmChime(): void {
     osc.frequency.exponentialRampToValueAtTime(880, now + 0.08);
 
     gain.gain.setValueAtTime(0.001, now);
-    gain.gain.exponentialRampToValueAtTime(0.14, now + 0.02);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+    gain.gain.exponentialRampToValueAtTime(0.09, now + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
 
     osc.connect(gain);
     gain.connect(ctx.destination);
 
     osc.start(now);
-    osc.stop(now + 0.15);
-
-    osc.onended = () => {
-      ctx.close().catch(() => {});
-    };
+    osc.stop(now + 0.17);
+    window.setTimeout(() => {
+      void ctx.close();
+    }, 300);
   } catch {
-    // Audio playback may be blocked prior to gesture or unsupported
+    // Ignore audio context autoplay restrictions
   }
 }

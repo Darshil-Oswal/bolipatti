@@ -3,7 +3,7 @@ FROM node:20-alpine AS client-builder
 WORKDIR /app/client
 
 COPY client/package*.json ./
-RUN NODE_OPTIONS=--dns-result-order=ipv4first npm install --no-audit --no-fund
+RUN NODE_OPTIONS=--dns-result-order=ipv4first npm install --no-audit --no-fund --fetch-retries=3 --fetch-timeout=15000
 
 COPY client/ ./
 RUN npm run build
@@ -16,7 +16,7 @@ ENV NODE_ENV=production
 ENV PORT=3000
 
 COPY server/package*.json ./server/
-RUN cd server && NODE_OPTIONS=--dns-result-order=ipv4first npm install --omit=dev --no-audit --no-fund
+RUN cd server && NODE_OPTIONS=--dns-result-order=ipv4first npm install --omit=dev --no-audit --no-fund --fetch-retries=3 --fetch-timeout=15000
 
 COPY server/ ./server/
 COPY --from=client-builder /app/client/dist ./client/dist

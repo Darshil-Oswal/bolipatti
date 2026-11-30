@@ -9,7 +9,7 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 
-app.use(express.json({ limit: '64kb' }));
+app.use(express.json({ limit: '6mb' }));
 
 function getCloudProviderConfig() {
   const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
@@ -23,18 +23,20 @@ function getCloudProviderConfig() {
 
 function buildExtractionPrompt(text, language, localDraft) {
   return [
-    'Extract structured Indian informal job-contract details from the worker speech transcript.',
+    'Extract structured Indian informal job-contract details from the worker speech transcript (Hindi, Marathi, Hinglish, Marathlish, or Indian English).',
     `Language hint: ${language || 'hi-IN'}.`,
     `Local draft hint (may have missing or misheard fields): ${JSON.stringify(localDraft || {})}`,
     `Transcript: "${text}"`,
     'Return ONLY valid JSON with these exact keys:',
     '{',
-    '  "job_type": string (short 2-3 word title in English Title Case, e.g. "Hall Painting"),',
-    '  "total_amount_inr": number (0 if not stated),',
-    '  "advance_paid_inr": number (0 if not stated),',
-    '  "material_payer": "client" | "worker" | null,',
-    '  "deadline_date": string | null (e.g. "Sunday", "Tomorrow", "In 3 days", or null),',
-    '  "addendums": [{ "description": string, "amount_inr": number }]',
+    '  "customer_name": string (empty string "" if not stated, e.g. "Sharma ji", "Mrs. Deshmukh"),',
+    '  "job_type": string (short 2-3 word title in English Title Case, e.g. "Wall Painting"),',
+    '  "total_amount_inr": number (0 if not stated; total contract amount including addendums),',
+    '  "advance_paid_inr": number (0 if not stated; ONLY money received upfront as advance/kharchi),',
+    '  "material_payer": "client" | "worker" | "worker_reimbursed" | null,',
+    '  "deadline_date": string | null (e.g. "Sunday", "Tomorrow", "In 3 days", "20 Jan"; null if invalid calendar date like 30 Feb or omitted),',
+    '  "addendums": [{ "description": string, "amount_inr": number }],',
+    '  "materials_list": [{ "name": string, "cost_inr": number, "qty": string }]',
     '}',
   ].join('\n');
 }
@@ -48,7 +50,7 @@ function parseJsonFromModelText(rawText) {
 }
 
 async function callGeminiExtract(apiKey, prompt, signal) {
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
   const resp = await fetch(endpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -156,6 +158,89 @@ app.post('/api/parse', async (req, res) => {
       fallback: true,
       reason: 'cloud_unavailable',
     });
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+// Optional Cloud Audio Transcription fallback when browser SpeechRecognition is unavailable/blocked
+app.post('/api/transcribe', async (req, res) => {
+  const { audioBase64, mimeType, language } = req.body || {};
+  if (typeof audioBase64 !== 'string' || audioBase64.length < 16) {
+    res.status(400).json({ ok: false, error: 'Missing audio payload' });
+    return;
+  }
+
+  const config = getCloudProviderConfig();
+  if (!config) {
+    res.json({ ok: false, fallback: true, reason: 'no_cloud_key' });
+    return;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 14000);
+
+  try {
+    let transcript = '';
+    if (config.provider === 'gemini') {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(config.apiKey)}`;
+      const prompt = [
+        `Transcribe this worker audio clip verbatim in ${language || 'hi-IN'} (Hindi, Marathi, Hinglish, Marathlish, or Indian English).`,
+        'Preserve numbers, amounts, names, and dates accurately.',
+        'Return ONLY JSON: { "transcript": "..." }',
+      ].join(' ');
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                { text: prompt },
+                { inlineData: { mimeType: mimeType || 'audio/webm', data: audioBase64 } },
+              ],
+            },
+          ],
+          generationConfig: {
+            temperature: 0.1,
+            responseMimeType: 'application/json',
+          },
+        }),
+      });
+      if (!resp.ok) throw new Error(`Gemini STT HTTP ${resp.status}`);
+      const data = await resp.json();
+      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+      const parsed = parseJsonFromModelText(rawText);
+      transcript = typeof parsed.transcript === 'string' ? parsed.transcript.trim() : '';
+    } else {
+      const buffer = Buffer.from(audioBase64, 'base64');
+      const cleanMime = mimeType || 'audio/webm';
+      const ext = cleanMime.includes('mp4') ? 'm4a' : cleanMime.includes('wav') ? 'wav' : 'webm';
+      const form = new FormData();
+      form.append('file', new Blob([buffer], { type: cleanMime }), `speech.${ext}`);
+      form.append('model', 'saarika:v2');
+      if (language) form.append('language_code', language);
+      const resp = await fetch('https://api.sarvam.ai/speech-to-text', {
+        method: 'POST',
+        headers: { 'api-subscription-key': config.apiKey },
+        signal: controller.signal,
+        body: form,
+      });
+      if (!resp.ok) throw new Error(`Sarvam STT HTTP ${resp.status}`);
+      const data = await resp.json();
+      transcript = typeof data?.transcript === 'string' ? data.transcript.trim() : '';
+    }
+
+    if (!transcript) {
+      res.json({ ok: false, fallback: true, reason: 'empty_transcript' });
+      return;
+    }
+
+    res.json({ ok: true, provider: config.provider, transcript });
+  } catch (err) {
+    console.warn('[BoliPatti] /api/transcribe error:', err?.message || err);
+    res.json({ ok: false, fallback: true, reason: 'cloud_stt_unavailable' });
   } finally {
     clearTimeout(timer);
   }
