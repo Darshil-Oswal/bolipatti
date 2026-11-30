@@ -204,6 +204,9 @@ export function mergeSpeechSegments(segments: string[]): string {
       if (remaining) {
         merged[merged.length - 1] = `${prev} ${remaining}`.trim();
       }
+    } else if (/\d{1,3}$/.test(prev) && /^000(?:\b|$)/.test(seg)) {
+      // Join Chrome en-IN split thousands token (e.g. "... of 25" + "000" -> "... of 25000")
+      merged[merged.length - 1] = `${prev}${seg}`;
     } else {
       merged.push(seg);
     }
@@ -400,7 +403,7 @@ export function startSpeechRecognition(
   let hasReceivedSpeech = false;
   let committedChunks: string[] = [];
   let currentFinals: string[] = [];
-  let currentInterim = '';
+  let currentInterims: string[] = [];
   let accumulatedText = '';
 
   // Auxiliary real-mic stream + VU analyser + optional cloud MediaRecorder
@@ -716,7 +719,8 @@ export function startSpeechRecognition(
       recognition.maxAlternatives = 1;
 
       currentFinals = [];
-      currentInterim = '';
+      currentInterims = [];
+      let sessionPeakText = '';
 
       recognition.onstart = () => {
         if (activeInstance !== recognition || aborted) return;
@@ -755,13 +759,36 @@ export function startSpeechRecognition(
           }
         }
 
+        // Preserve ALL active interim segments rather than only the last element
         currentFinals = finals;
-        currentInterim = interims[interims.length - 1] ?? '';
+        currentInterims = interims;
+
+        const sessionText = mergeSpeechSegments([...currentFinals, ...currentInterims]);
+        if (finals.length === 0 && sessionPeakText && sessionText) {
+          const peakWords = sessionPeakText.toLowerCase().split(/\s+/).filter(Boolean);
+          const nextWords = sessionText.toLowerCase().split(/\s+/).filter(Boolean);
+          const peakSet = new Set(peakWords);
+          const hasWordOverlap = nextWords.some((w) => peakSet.has(w));
+          if (
+            peakWords.length >= 3 &&
+            nextWords.length <= peakWords.length - 2 &&
+            !hasWordOverlap
+          ) {
+            // Browser cleared its unfinalized buffer mid-utterance (e.g. Android en-IN split): commit peak first
+            const preserved = mergeSpeechSegments([...committedChunks, sessionPeakText]);
+            committedChunks = preserved ? [preserved] : committedChunks;
+            sessionPeakText = sessionText;
+          }
+        }
+
+        if (sessionText && sessionText.split(/\s+/).length >= sessionPeakText.split(/\s+/).filter(Boolean).length) {
+          sessionPeakText = sessionText;
+        }
 
         const allPieces = [
           ...committedChunks,
           ...currentFinals,
-          ...(currentInterim ? [currentInterim] : []),
+          ...currentInterims,
         ];
         const combined = mergeSpeechSegments(allPieces);
 
@@ -823,11 +850,11 @@ export function startSpeechRecognition(
           return;
         }
 
-        // Persist finalized AND trailing interim segments across restarts without losing words
+        // Persist finalized AND active interim segments across restarts without losing words
         const endingPieces = [
           ...committedChunks,
           ...currentFinals,
-          ...(currentInterim ? [currentInterim] : []),
+          ...currentInterims,
         ];
         const combinedNow = mergeSpeechSegments(endingPieces);
         if (combinedNow) {

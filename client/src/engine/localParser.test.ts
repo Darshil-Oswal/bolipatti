@@ -571,6 +571,152 @@ assertTrue(Boolean(legacyNormalized.worker_name) && Boolean(legacyNormalized.wor
       ctrl?.stop();
     });
     assertEqual(manualResult, 'Kitchen painting 12000 total', 'Manual stop flushes interim transcript cleanly');
+
+    // Test C: Chrome en-IN multi-interim & split "25" + "000" MUST NOT collapse to "25"
+    const baseLenC = instances.length;
+    const enMultiInterims: string[] = [];
+    const enMultiResult = await new Promise<string>((resolve) => {
+      const ctrl = startSpeechRecognition({
+        lang: 'en-IN',
+        continuous: true,
+        silenceTimeoutMs: 2500,
+        onInterim: (t) => enMultiInterims.push(t),
+        onFinal: (t) => resolve(t),
+      });
+      instances[baseLenC].onresult?.({
+        resultIndex: 0,
+        results: [
+          {
+            isFinal: false,
+            length: 1,
+            0: {
+              transcript: 'work at sharmaji house of hall painting got 5000 advance and the total work is of',
+              confidence: 0.9,
+            },
+          },
+          {
+            isFinal: false,
+            length: 1,
+            0: { transcript: '25', confidence: 0.9 },
+          },
+        ],
+      });
+      assertTrue(
+        enMultiInterims[enMultiInterims.length - 1].includes('sharmaji') &&
+          enMultiInterims[enMultiInterims.length - 1].includes('25'),
+        'Multi-interim preserves first segment alongside trailing "25"'
+      );
+      instances[baseLenC].onresult?.({
+        resultIndex: 0,
+        results: [
+          {
+            isFinal: false,
+            length: 1,
+            0: {
+              transcript: 'work at sharmaji house of hall painting got 5000 advance and the total work is of',
+              confidence: 0.9,
+            },
+          },
+          {
+            isFinal: false,
+            length: 1,
+            0: { transcript: '25', confidence: 0.9 },
+          },
+          {
+            isFinal: false,
+            length: 1,
+            0: { transcript: '000', confidence: 0.9 },
+          },
+        ],
+      });
+      ctrl?.stop();
+    });
+    const parsedEnMulti = parseDealTranscript(enMultiResult, 'en-IN');
+    assertEqual(parsedEnMulti.customer_name, 'Sharmaji', 'en-IN extracts Sharmaji');
+    assertEqual(parsedEnMulti.job_type, 'Hall Painting', 'en-IN extracts Hall Painting');
+    assertEqual(parsedEnMulti.advance_paid_inr, 5000, 'en-IN preserves advance 5000');
+    assertEqual(parsedEnMulti.total_amount_inr, 25000, 'en-IN joins split 25 + 000 into 25000');
+    assertEqual(parsedEnMulti.balance_due_inr, 20000, 'en-IN calculates balance 20000');
+
+    // Test D: Browser interim-buffer reset to bare "25" MUST preserve earlier spoken phrase
+    const baseLenD = instances.length;
+    const enResetResult = await new Promise<string>((resolve) => {
+      const ctrl = startSpeechRecognition({
+        lang: 'en-IN',
+        continuous: true,
+        silenceTimeoutMs: 2500,
+        onFinal: (t) => resolve(t),
+      });
+      instances[baseLenD].onresult?.({
+        resultIndex: 0,
+        results: [
+          {
+            isFinal: false,
+            length: 1,
+            0: {
+              transcript: 'work at sharmaji house of hall painting got 5000 advance and the total work is of',
+              confidence: 0.9,
+            },
+          },
+        ],
+      });
+      // Simulate Chrome/Android wiping results[0] down to just "25" (and then "25 000")
+      instances[baseLenD].onresult?.({
+        resultIndex: 0,
+        results: [
+          {
+            isFinal: false,
+            length: 1,
+            0: { transcript: '25', confidence: 0.9 },
+          },
+        ],
+      });
+      instances[baseLenD].onresult?.({
+        resultIndex: 0,
+        results: [
+          {
+            isFinal: false,
+            length: 1,
+            0: { transcript: '25 000', confidence: 0.92 },
+          },
+        ],
+      });
+      ctrl?.stop();
+    });
+    const parsedEnReset = parseDealTranscript(enResetResult, 'en-IN');
+    assertEqual(parsedEnReset.total_amount_inr, 25000, 'Buffered reset keeps total 25000');
+    assertEqual(parsedEnReset.advance_paid_inr, 5000, 'Buffered reset keeps advance 5000');
+
+    // Direct parser coverage for English variants reported in live testing
+    const enExact = parseDealTranscript(
+      'work at sharmaji house of hall painting got 5000 advance and the total work is of 25000',
+      'en-IN'
+    );
+    assertEqual(enExact.customer_name, 'Sharmaji', 'Exact EN customer = Sharmaji');
+    assertEqual(enExact.total_amount_inr, 25000, 'Exact EN total = 25000');
+    assertEqual(enExact.advance_paid_inr, 5000, 'Exact EN advance = 5000');
+    assertEqual(enExact.balance_due_inr, 20000, 'Exact EN balance = 20000');
+
+    const enSpaced = parseDealTranscript(
+      'work at sharmaji house of hall painting got 5, 000 advance and the total work is of 25 000',
+      'en-IN'
+    );
+    assertEqual(enSpaced.total_amount_inr, 25000, 'Spaced EN thousands 25 000 -> 25000');
+    assertEqual(enSpaced.advance_paid_inr, 5000, 'Comma-spaced EN thousands 5, 000 -> 5000');
+
+    const enRsDot = parseDealTranscript(
+      'work at sharmaji house of hall painting got Rs.5000 advance and the total work is of Rs.25,000',
+      'en-IN'
+    );
+    assertEqual(enRsDot.total_amount_inr, 25000, 'Glued Rs.25,000 -> 25000');
+    assertEqual(enRsDot.advance_paid_inr, 5000, 'Glued Rs.5000 -> 5000');
+
+    const enAdjacentRole = parseDealTranscript(
+      'work at Sharmaji house hall painting 5000 advance total 25000',
+      'en-IN'
+    );
+    assertEqual(enAdjacentRole.total_amount_inr, 25000, 'Adjacent "5000 advance total 25000" total = 25000');
+    assertEqual(enAdjacentRole.advance_paid_inr, 5000, 'Adjacent "5000 advance total 25000" advance = 5000');
     } finally {
       if (prevNav === undefined) {
         delete (globalThis as { navigator?: unknown }).navigator;

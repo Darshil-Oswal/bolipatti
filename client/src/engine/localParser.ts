@@ -467,6 +467,10 @@ const NON_CUSTOMER_WORDS = new Set([
   'saade', 'dedh', 'ek', 'do', 'teen', 'chaar', 'char', 'paanch', 'panch', 'chhe', 'saat',
   'aath', 'nau', 'das', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight',
   'nine', 'ten', 'hazar', 'hazaar', 'sau', 'lakh', 'plumbing', 'wiring', 'repair', 'fitting',
+  'my', 'your', 'his', 'her', 'our', 'their', 'the', 'this', 'that', 'these', 'those', 'at',
+  'for', 'in', 'on', 'of', 'is', 'was', 'got', 'big', 'small', 'near', 'full', 'entire',
+  'whole', 'home', 'site', 'villa', 'bungalow', 'kothi', 'nice', 'good', 'clean', 'white',
+  'rented', 'own', 'private', 'complete', 'build', 'building',
   'सामान', 'सामन', 'पेंट', 'पेंटिंग', 'काम', 'कुल', 'एडवांस', 'खर्ची', 'सर', 'मैडम',
   'साहब', 'मालिक', 'क्लाइंट', 'ग्राहक', 'त्यांचे', 'मेरा', 'हमारा', 'माझं', 'देंगे',
   'दिन', 'दिवस', 'महीना', 'हफ्ता', 'साल', 'ऊपर', 'नीचे', 'बाहर', 'अंदर', 'सामने',
@@ -541,11 +545,14 @@ export function normalizeText(input: string): string {
 
   return out
     .toLowerCase()
+    .replace(/\b(?:rs\.?|inr)\s*(?=\d)/g, ' rs ')
     .replace(/\b(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)-(one|two|three|four|five|six|seven|eight|nine)\b/g, '$1 $2')
     .replace(/\b([a-z0-9.]+)\s+and\s+a\s+half\s+thousands?\b/g, 'saade $1 hazar')
     .replace(/\bthousands?\b/g, ' hazar ')
     .replace(/\bhundreds?\b/g, ' sau ')
     .replace(/(\d),(\d)/g, '$1$2')
+    .replace(/\b(\d{1,2})(?:,\s*|\s+)(\d{2})(?:,\s*|\s+)(000)\b/g, '$1$2$3')
+    .replace(/\b(\d{1,3})(?:,\s*|\s+)(000)\b/g, '$1$2')
     .replace(/([a-z0-9.])([,;!?()])/g, '$1 $2 ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -901,6 +908,14 @@ function buildOwnedMentionWindows(
     const currLeftHasRole = hasStrongCueInTokens(leftSlices[i]);
     const nextRightHasRole = hasStrongCueInTokens(nextRightPreview);
 
+    const getCueFamily = (tok: string): string | null => {
+      if (ADVANCE_CUES.has(tok)) return 'advance';
+      if (STRONG_TOTAL_CUES.has(tok)) return 'total';
+      if (BALANCE_CUES.has(tok)) return 'balance';
+      if (EXTRA_SINGLE_CUES.has(tok)) return 'extra';
+      return null;
+    };
+
     for (let k = gapStart; k < gapEnd; k += 1) {
       const tok = tokens[k];
       if (FILLER_CONNECTORS.has(tok)) {
@@ -915,6 +930,24 @@ function buildOwnedMentionWindows(
 
       const dCurr = getEffectiveRightSteps(tokens, gapStart, k);
       const dNext = getEffectiveLeftSteps(tokens, k, gapEnd - 1);
+
+      const tokFamily = getCueFamily(tok);
+      const existingRightFamilies = new Set(
+        rightSlices[i].map(getCueFamily).filter((f): f is string => Boolean(f))
+      );
+
+      // If curr already claimed a role cue (e.g. "5000 advance") and a different role cue
+      // immediately introduces next (e.g. "total 25000"), bind that prefix to next.
+      if (
+        !nextRightHasRole &&
+        dNext <= 2 &&
+        tokFamily &&
+        existingRightFamilies.size > 0 &&
+        !existingRightFamilies.has(tokFamily)
+      ) {
+        leftSlices[i + 1].push(...tokens.slice(k, gapEnd));
+        break;
+      }
 
       if (currLeftHasRole && !nextRightHasRole) {
         leftSlices[i + 1].push(tok);
@@ -1204,6 +1237,23 @@ export function extractCustomerName(rawText: string): string {
     }
   }
 
+  // 2b. Attached Indian honorific suffix (common in en-IN STT): "Sharmaji", "Vermaji", "Patelsaab"
+  const attachedHonorificMatch = input.match(
+    /\b([A-Za-z]{4,})(ji|sahab|saheb|bhau|dada|kaka|sheth)\b/i
+  );
+  if (attachedHonorificMatch) {
+    const wholeLower = attachedHonorificMatch[0].toLowerCase();
+    const stemLower = attachedHonorificMatch[1].toLowerCase();
+    const blockedAttached = new Set(['sabji', 'bhaji', 'darji', 'farji', 'marji', 'arzi', 'fauji', 'emoji', 'fiji']);
+    if (
+      !blockedAttached.has(wholeLower) &&
+      !NON_CUSTOMER_WORDS.has(stemLower) &&
+      !NON_CUSTOMER_WORDS.has(wholeLower)
+    ) {
+      return titleCase(attachedHonorificMatch[0]);
+    }
+  }
+
   // 3. Devanagari honorific suffix: "शर्मा जी", "देशमुख साहेब", "पाटील काका"
   const devaSuffixMatch = input.match(
     /([\u0900-\u097F]{2,})\s+(जी|साहेब|साहब|सर|मॅडम|मैडम|भाऊ|भाई|काका|ताई|दादा|शेठ)/
@@ -1232,10 +1282,14 @@ export function extractCustomerName(rawText: string): string {
     }
   }
 
-  // 5. Possessive home/shop site without honorific: "Rahul ke ghar", "Amit's flat"
-  const sitePossessiveMatch = input.match(
-    /\b([A-Za-z]{3,})\s*(?:'s|\s+(?:ke|ki|ka|cha|chi|che))\s+(?:ghar|dukaan|dukan|shop|flat|office|house|site|bungalow|villa|kothi)\b/i
-  );
+  // 5. Possessive or site-preposition home/shop site: "Rahul ke ghar", "Amit's flat", "at Sharmaji house"
+  const sitePossessiveMatch =
+    input.match(
+      /\b([A-Za-z]{3,})\s*(?:'s|\s+(?:ke|ki|ka|cha|chi|che))\s+(?:ghar|dukaan|dukan|shop|flat|office|house|home|site|bungalow|villa|kothi)\b/i
+    ) ??
+    input.match(
+      /\b(?:at|for|in)\s+([A-Za-z]{3,})\s+(?:ghar|dukaan|dukan|shop|flat|office|house|home|site|bungalow|villa|kothi)\b/i
+    );
   if (sitePossessiveMatch) {
     const word = sitePossessiveMatch[1];
     if (!NON_CUSTOMER_WORDS.has(word.toLowerCase())) {
