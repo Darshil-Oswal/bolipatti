@@ -19,7 +19,7 @@ docker compose up --build
 Then open **http://localhost:3000** in your browser.
 
 - `/api/status` returns `{"mode":"local","hasCloudKey":false}` when no cloud keys are set.
-- To run in the background: `docker compose up --build -d` (stop with `docker compose down`).
+- `docker-compose.yml` includes a container `healthcheck` on `/api/status`, so `docker compose up --build -d --wait` waits cleanly until port `3000` is ready (stop with `docker compose down`).
 
 ### Local Client Development (Optional)
 

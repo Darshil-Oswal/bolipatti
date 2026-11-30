@@ -280,6 +280,6 @@ if (fs.existsSync(clientDistPath)) {
 app.listen(PORT, '0.0.0.0', () => {
   const hasKey = Boolean(getCloudProviderConfig());
   console.log(
-    `[BoliPatti] Server listening on http://0.0.0.0:${PORT} (mode: ${hasKey ? 'hybrid_ai' : 'local'})`
+    `[BoliPatti] Open app -> http://localhost:${PORT} (bound 0.0.0.0:${PORT}, mode: ${hasKey ? 'hybrid_ai' : 'local'})`
   );
 });

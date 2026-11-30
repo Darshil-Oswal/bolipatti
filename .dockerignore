@@ -6,4 +6,4 @@ client/dist
 .env
 .env.*
 *.log
-docs/mockups
+docs
